@@ -2310,7 +2310,7 @@ pub async fn fetch_and_decode_image(url: &str) -> Result<DecodedImage, String> {
         .get(url)
         .header(
             reqwest::header::USER_AGENT,
-            crate::ctrip::http::USER_AGENT_VAL,
+            crate::ctrip::http::current_user_agent(),
         )
         .send()
         .await

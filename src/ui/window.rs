@@ -3844,7 +3844,7 @@ async fn execute_monitor_batch(rooms_snapshot: &[stores::WatchedRoomRecord]) -> 
             let cin = NaiveDate::parse_from_str(&cin_s, "%Y-%m-%d").unwrap_or(today);
             let cout = NaiveDate::parse_from_str(&cout_s, "%Y-%m-%d")
                 .unwrap_or_else(|_| cin.succ_opt().unwrap_or(today));
-            let res = rooms::get_rooms(&hid, cin, cout, false).await;
+            let res = rooms::get_rooms_for_monitor(&hid, cin, cout, false).await;
             MonitorGroupResult {
                 hotel_id: hid,
                 check_in: cin_s,

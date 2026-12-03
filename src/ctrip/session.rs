@@ -370,44 +370,58 @@ pub fn guid_cookie() -> Option<String> {
     })
 }
 
-pub fn set_runtime_cookie(name: &str, value: &str) {
-    if let Ok(mut s) = lock().write() {
-        s.runtime_cookies.insert(
-            name.to_string(),
-            StoredCookie {
-                name: name.to_string(),
-                value: value.to_string(),
-                path: "/".to_string(),
-                expires: default_expires(),
-                secure: false,
-                http_only: false,
-            },
-        );
-    }
-}
-
 pub fn cookie_header() -> String {
     let Ok(s) = lock().read() else {
         return String::new();
     };
-    s.runtime_cookies
+    let mut pairs: Vec<(&str, &str)> = s
+        .runtime_cookies
         .values()
-        .filter(|c| !c.is_expired())
-        .map(|c| format!("{}={}", c.name, c.value))
+        .filter(|c| !c.is_expired() && !c.value.is_empty())
+        .map(|c| (c.name.as_str(), c.value.as_str()))
+        .collect();
+    pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+fn should_accept_set_cookie(name: &str, val: &str, attrs: &str) -> bool {
+    if name.is_empty() || val.is_empty() {
+        return false;
+    }
+    for attr in attrs.split(';').map(|a| a.trim()) {
+        if let Some((ak, av)) = attr.split_once('=') {
+            let k_low = ak.trim().to_ascii_lowercase();
+            let v_low = av.trim().to_ascii_lowercase();
+            if k_low == "max-age" && v_low == "0" {
+                return false;
+            }
+            if k_low == "expires" && v_low.contains("1970") {
+                return false;
+            }
+            if k_low == "domain" {
+                let d = v_low.trim_start_matches('.');
+                if !(d == "ctrip.com" || d.ends_with(".ctrip.com")) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 pub fn absorb_set_cookie_headers(headers: &[&str]) {
     let mut updates = Vec::new();
     for h in headers {
-        if let Some((nv, _)) = h.split_once(';').or(Some((h, ""))) {
-            if let Some((name, val)) = nv.split_once('=') {
-                let n = name.trim();
-                let v = val.trim();
-                if !n.is_empty() {
-                    updates.push((n.to_string(), v.to_string()));
-                }
+        let (nv, attrs) = h.split_once(';').unwrap_or((h, ""));
+        if let Some((name, val)) = nv.split_once('=') {
+            let n = name.trim();
+            let v = val.trim();
+            if should_accept_set_cookie(n, v, attrs) {
+                updates.push((n.to_string(), v.to_string()));
             }
         }
     }
@@ -415,7 +429,19 @@ pub fn absorb_set_cookie_headers(headers: &[&str]) {
         return;
     }
     if let Ok(mut s) = lock().write() {
+        let signed_in = s
+            .runtime_cookies
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cticket") && !v.value.trim().is_empty());
         for (n, v) in updates {
+            if signed_in
+                && n.eq_ignore_ascii_case("GUID")
+                && s.runtime_cookies
+                    .iter()
+                    .any(|(k, cur)| k.eq_ignore_ascii_case("GUID") && !cur.value.trim().is_empty())
+            {
+                continue;
+            }
             s.runtime_cookies.insert(
                 n.clone(),
                 StoredCookie {

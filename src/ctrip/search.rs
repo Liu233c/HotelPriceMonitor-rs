@@ -14,7 +14,7 @@ pub async fn search_hotels(keyword: &str, max_results: usize) -> Vec<HotelSugges
     let encoded: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
     let url = format!("{SEARCH_URL}{encoded}");
 
-    let Ok(body) = http::get_bytes(&url, Some(http::HOME_URL), Duration::from_secs(15)).await else {
+    let Ok(body) = http::get_json_bytes(&url, Some(http::HOME_URL), Duration::from_secs(15)).await else {
         return Vec::new();
     };
     let Ok(root) = serde_json::from_slice::<Value>(&body) else {

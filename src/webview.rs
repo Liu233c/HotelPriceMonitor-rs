@@ -3,7 +3,8 @@ use crate::ctrip::session::{self, StoredCookie};
 use std::collections::HashMap;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Environment, ICoreWebView2_2, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+    ICoreWebView2Environment, ICoreWebView2Settings2, ICoreWebView2_2,
+    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
 };
 use webview2_com::{
     CapturePreviewCompletedHandler, CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler,
@@ -233,6 +234,15 @@ impl WebViewHost {
         }
 
         self.controller = Some(ctrl);
+        if let Ok(settings) = unsafe { wv.Settings() } {
+            if let Ok(settings2) = settings.cast::<ICoreWebView2Settings2>() {
+                let mut ua_ptr = PWSTR::null();
+                if unsafe { settings2.UserAgent(&mut ua_ptr) }.is_ok() {
+                    let ua = CoTaskMemPWSTR::from(ua_ptr).to_string();
+                    crate::ctrip::http::set_browser_user_agent(&ua);
+                }
+            }
+        }
         self.webview = Some(wv);
         self.ready = true;
         self.apply_bounds(self.last_rect);
@@ -339,7 +349,7 @@ impl WebViewHost {
         let Some(ref wv) = self.webview else { return };
         let Ok(wv2) = wv.cast::<ICoreWebView2_2>() else { return };
         let Ok(mgr) = (unsafe { wv2.CookieManager() }) else { return };
-        let url_w = HSTRING::from(session::COOKIE_URL);
+        let url_w = HSTRING::from("");
         let parent_main = self.parent_hwnd;
         let handler = GetCookiesCompletedHandler::create(Box::new(move |err, list| {
             if err.is_err() {
@@ -358,6 +368,14 @@ impl WebViewHost {
             for i in 0..count {
                 unsafe {
                     let Ok(c) = list.GetValueAtIndex(i) else { continue };
+                    let mut dom_ptr = PWSTR::null();
+                    if c.Domain(&mut dom_ptr).is_ok() {
+                        let dom = CoTaskMemPWSTR::from(dom_ptr).to_string().to_ascii_lowercase();
+                        let clean_dom = dom.trim_start_matches('.');
+                        if !(clean_dom == "ctrip.com" || clean_dom.ends_with(".ctrip.com")) {
+                            continue;
+                        }
+                    }
                     let mut n_ptr = PWSTR::null();
                     let mut v_ptr = PWSTR::null();
                     let mut p_ptr = PWSTR::null();

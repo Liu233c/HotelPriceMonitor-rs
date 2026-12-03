@@ -1,15 +1,86 @@
 use crate::core::{logger, stores};
 use crate::ctrip::session;
 use rand::Rng;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, COOKIE, ORIGIN, REFERER, SET_COOKIE, USER_AGENT};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, COOKIE, ORIGIN, REFERER,
+    SET_COOKIE, USER_AGENT,
+};
 use reqwest::{Client, Proxy, Response};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const USER_AGENT_VAL: &str = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36";
+pub const DEFAULT_DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0";
 pub const ORIGIN_URL: &str = "https://m.ctrip.com";
+pub const PC_ORIGIN_URL: &str = "https://hotels.ctrip.com";
 pub const HOME_URL: &str = "https://m.ctrip.com/";
+
+static BROWSER_UA: OnceLock<RwLock<String>> = OnceLock::new();
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RequestKind {
+    ApiCors,
+    Navigate,
+}
+
+pub fn set_browser_user_agent(ua: &str) {
+    let trimmed = ua.trim();
+    if trimmed.is_empty() || !trimmed.contains("Mozilla/") {
+        return;
+    }
+    let lock = BROWSER_UA.get_or_init(|| RwLock::new(DEFAULT_DESKTOP_UA.to_string()));
+    if let Ok(mut g) = lock.write() {
+        *g = trimmed.to_string();
+    }
+}
+
+pub fn current_user_agent() -> String {
+    BROWSER_UA
+        .get()
+        .and_then(|l| l.read().ok().map(|s| s.clone()))
+        .unwrap_or_else(|| DEFAULT_DESKTOP_UA.to_string())
+}
+
+fn extract_major_version(ua: &str, token: &str) -> Option<String> {
+    let pos = ua.find(token)?;
+    let rest = &ua[pos + token.len()..];
+    let major: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if major.is_empty() { None } else { Some(major) }
+}
+
+fn sec_ch_ua_for(ua: &str) -> String {
+    let chrome_v = extract_major_version(ua, "Chrome/").unwrap_or_else(|| "134".into());
+    let edge_v = extract_major_version(ua, "Edg/").unwrap_or_else(|| chrome_v.clone());
+    format!(
+        "\"Chromium\";v=\"{chrome_v}\", \"Not:A-Brand\";v=\"24\", \"Microsoft Edge\";v=\"{edge_v}\""
+    )
+}
+
+fn origin_from_url(raw: &str) -> Option<String> {
+    let u = url::Url::parse(raw).ok()?;
+    let host = u.host_str()?;
+    let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Some(format!("{}://{host}{port}", u.scheme()))
+}
+
+fn compute_fetch_site(target_url: &str, referrer: Option<&str>) -> &'static str {
+    let Some(ref_str) = referrer else {
+        return "none";
+    };
+    let (Ok(tu), Ok(ru)) = (url::Url::parse(target_url), url::Url::parse(ref_str)) else {
+        return "same-site";
+    };
+    let (Some(th), Some(rh)) = (tu.host_str(), ru.host_str()) else {
+        return "same-site";
+    };
+    if tu.scheme() == ru.scheme() && th.eq_ignore_ascii_case(rh) && tu.port_or_known_default() == ru.port_or_known_default() {
+        "same-origin"
+    } else if th.ends_with(".ctrip.com") && rh.ends_with(".ctrip.com") {
+        "same-site"
+    } else {
+        "cross-site"
+    }
+}
 
 struct ClientPoolState {
     generation: u64,
@@ -24,7 +95,8 @@ fn build_client(node: Option<&stores::ProxyNode>, timeout: Duration) -> Result<C
         .timeout(timeout)
         .pool_idle_timeout(Duration::from_secs(120))
         .gzip(true)
-        .deflate(true);
+        .deflate(true)
+        .brotli(true);
 
     if let Some(n) = node {
         let mut p = Proxy::all(n.endpoint())?;
@@ -60,12 +132,79 @@ fn get_or_create_client(node: Option<&stores::ProxyNode>) -> Result<Client, Stri
     Ok(client)
 }
 
-fn base_headers(referrer: Option<&str>) -> HeaderMap {
+fn base_headers(target_url: &str, referrer: Option<&str>, kind: RequestKind) -> HeaderMap {
     let mut h = HeaderMap::new();
-    h.insert(USER_AGENT, HeaderValue::from_static(USER_AGENT_VAL));
-    h.insert(ACCEPT, HeaderValue::from_static("application/json"));
-    h.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("zh-CN,zh;q=0.9"));
-    h.insert(ORIGIN, HeaderValue::from_static(ORIGIN_URL));
+    let ua = current_user_agent();
+    if let Ok(hv) = HeaderValue::from_str(&ua) {
+        h.insert(USER_AGENT, hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(&sec_ch_ua_for(&ua)) {
+        h.insert(HeaderName::from_static("sec-ch-ua"), hv);
+    }
+    h.insert(
+        HeaderName::from_static("sec-ch-ua-mobile"),
+        HeaderValue::from_static("?0"),
+    );
+    h.insert(
+        HeaderName::from_static("sec-ch-ua-platform"),
+        HeaderValue::from_static("\"Windows\""),
+    );
+    h.insert(
+        ACCEPT_LANGUAGE,
+        HeaderValue::from_static("zh-CN,zh;q=0.9,en;q=0.8"),
+    );
+
+    match kind {
+        RequestKind::ApiCors => {
+            h.insert(
+                ACCEPT,
+                HeaderValue::from_static("application/json, text/plain, */*"),
+            );
+            let origin = referrer
+                .and_then(origin_from_url)
+                .unwrap_or_else(|| ORIGIN_URL.to_string());
+            if let Ok(hv) = HeaderValue::from_str(&origin) {
+                h.insert(ORIGIN, hv);
+            }
+            h.insert(
+                HeaderName::from_static("sec-fetch-mode"),
+                HeaderValue::from_static("cors"),
+            );
+            h.insert(
+                HeaderName::from_static("sec-fetch-dest"),
+                HeaderValue::from_static("empty"),
+            );
+        }
+        RequestKind::Navigate => {
+            h.insert(
+                ACCEPT,
+                HeaderValue::from_static(
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+                ),
+            );
+            h.insert(
+                HeaderName::from_static("upgrade-insecure-requests"),
+                HeaderValue::from_static("1"),
+            );
+            h.insert(
+                HeaderName::from_static("sec-fetch-mode"),
+                HeaderValue::from_static("navigate"),
+            );
+            h.insert(
+                HeaderName::from_static("sec-fetch-user"),
+                HeaderValue::from_static("?1"),
+            );
+            h.insert(
+                HeaderName::from_static("sec-fetch-dest"),
+                HeaderValue::from_static("document"),
+            );
+        }
+    }
+    h.insert(
+        HeaderName::from_static("sec-fetch-site"),
+        HeaderValue::from_static(compute_fetch_site(target_url, referrer)),
+    );
+
     let cookie_val = session::cookie_header();
     if !cookie_val.is_empty() {
         if let Ok(hv) = HeaderValue::from_str(&cookie_val) {
@@ -92,9 +231,14 @@ fn absorb_response_cookies(resp: &Response) {
     }
 }
 
-pub async fn get_bytes(url: &str, referrer: Option<&str>, timeout: Duration) -> Result<Vec<u8>, String> {
+async fn get_bytes_with_kind(
+    url: &str,
+    referrer: Option<&str>,
+    timeout: Duration,
+    kind: RequestKind,
+) -> Result<Vec<u8>, String> {
     execute_with_proxy(timeout, |client| {
-        let headers = base_headers(referrer);
+        let headers = base_headers(url, referrer, kind);
         let url = url.to_string();
         async move {
             let resp = client.get(&url).headers(headers).timeout(timeout).send().await?;
@@ -110,6 +254,14 @@ pub async fn get_bytes(url: &str, referrer: Option<&str>, timeout: Duration) -> 
     .await
 }
 
+pub async fn get_bytes(url: &str, referrer: Option<&str>, timeout: Duration) -> Result<Vec<u8>, String> {
+    get_bytes_with_kind(url, referrer, timeout, RequestKind::Navigate).await
+}
+
+pub async fn get_json_bytes(url: &str, referrer: Option<&str>, timeout: Duration) -> Result<Vec<u8>, String> {
+    get_bytes_with_kind(url, referrer, timeout, RequestKind::ApiCors).await
+}
+
 pub async fn post_json_bytes(
     url: &str,
     body: Vec<u8>,
@@ -119,7 +271,7 @@ pub async fn post_json_bytes(
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
     execute_with_proxy(timeout, |client| {
-        let mut headers = base_headers(Some(referrer));
+        let mut headers = base_headers(url, Some(referrer), RequestKind::ApiCors);
         headers.insert(
             reqwest::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json; charset=utf-8"),

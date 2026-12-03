@@ -7,34 +7,64 @@ use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrd},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrd},
     Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 const API_URL: &str = "https://m.ctrip.com/restapi/soa2/33278/getHotelRoomListInland";
-const REFERRER_PREFIX: &str = "https://m.ctrip.com/webapp/hotels/xtaro/detail?hotelid=";
+const REFERRER_PREFIX: &str = "https://hotels.ctrip.com/hotels/";
 const MAX_TITLE_SCAN_BYTES: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(18);
 
-static CONCURRENCY_GATE: Semaphore = Semaphore::const_new(4);
+static FOREGROUND_GATE: Semaphore = Semaphore::const_new(3);
+static BACKGROUND_GATE: Semaphore = Semaphore::const_new(1);
 static PACING_GATE: AsyncMutex<()> = AsyncMutex::const_new(());
 static SESSION_GATE: AsyncMutex<()> = AsyncMutex::const_new(());
 static SESSION_INIT: AtomicBool = AtomicBool::new(false);
 static START_TIME: OnceLock<Instant> = OnceLock::new();
 static NEXT_ALLOWED_MS: AtomicU64 = AtomicU64::new(0);
 static RATE_LIMIT_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static BACKOFF_STREAK: AtomicU32 = AtomicU32::new(0);
 static HOTEL_NAME_CACHE: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
 
 fn elapsed_ms() -> u64 {
     START_TIME.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-fn new_guid_hex() -> String {
-    let mut b = [0u8; 16];
-    rand::thread_rng().fill(&mut b);
-    b.iter().map(|v| format!("{v:02x}")).collect()
+fn detail_url(hotel_id: &str) -> String {
+    format!("{REFERRER_PREFIX}{}.html", hotel_id.trim())
+}
+
+fn fallback_device_cid() -> &'static str {
+    static DEVICE_CID: OnceLock<String> = OnceLock::new();
+    DEVICE_CID
+        .get_or_init(|| {
+            let tail: u64 = rand::thread_rng().gen_range(1_000_000_000_000_000..10_000_000_000_000_000);
+            format!("0903{tail}")
+        })
+        .as_str()
+}
+
+fn record_rate_limit_hit() {
+    let prev = BACKOFF_STREAK.fetch_add(1, AtomicOrd::AcqRel);
+    let exp = prev.min(4);
+    let base_sec = 20u64.saturating_mul(1u64 << exp).min(300);
+    let jitter_pct = rand::thread_rng().gen_range(85..=115) as u64;
+    let wait_ms = (base_sec * 1000 * jitter_pct) / 100;
+    let until = elapsed_ms().saturating_add(wait_ms);
+    let cur = RATE_LIMIT_UNTIL_MS.load(AtomicOrd::Acquire);
+    if until > cur {
+        RATE_LIMIT_UNTIL_MS.store(until, AtomicOrd::Release);
+    }
+}
+
+fn reset_rate_limit() {
+    if BACKOFF_STREAK.load(AtomicOrd::Relaxed) != 0 {
+        BACKOFF_STREAK.store(0, AtomicOrd::Release);
+    }
+    RATE_LIMIT_UNTIL_MS.store(0, AtomicOrd::Release);
 }
 
 #[derive(Serialize)]
@@ -72,28 +102,37 @@ struct RequestSearch<'a> {
 }
 
 async fn ensure_session(force: bool) {
-    if !force && (SESSION_INIT.load(AtomicOrd::Relaxed) || session::guid_cookie().is_some()) {
-        SESSION_INIT.store(true, AtomicOrd::Relaxed);
+    if !force && SESSION_INIT.load(AtomicOrd::Relaxed) && session::guid_cookie().is_some() {
         return;
     }
     let _guard = SESSION_GATE.lock().await;
-    if !force && (SESSION_INIT.load(AtomicOrd::Relaxed) || session::guid_cookie().is_some()) {
-        SESSION_INIT.store(true, AtomicOrd::Relaxed);
+    if !force && SESSION_INIT.load(AtomicOrd::Relaxed) && session::guid_cookie().is_some() {
         return;
     }
-    if http::get_bytes(http::HOME_URL, None, TIMEOUT).await.is_ok() {
-        SESSION_INIT.store(true, AtomicOrd::Relaxed);
+    if session::guid_cookie().is_none() || force {
+        let _ = http::get_bytes(http::HOME_URL, None, TIMEOUT).await;
     }
+    SESSION_INIT.store(true, AtomicOrd::Relaxed);
 }
 
-async fn wait_for_launch_slot() {
+async fn wait_for_launch_slot(background: bool) {
     let now = elapsed_ms();
     let rate_limited = now < RATE_LIMIT_UNTIL_MS.load(AtomicOrd::Acquire);
     let multi_proxy = stores::available_proxy_count() >= 2;
     let (min_gap, max_gap) = if rate_limited {
-        (1100, 1500)
+        if background {
+            (1800, 3200)
+        } else {
+            (1100, 1700)
+        }
+    } else if background {
+        if multi_proxy {
+            (280, 550)
+        } else {
+            (750, 1600)
+        }
     } else if multi_proxy {
-        (80, 150)
+        (90, 160)
     } else {
         (240, 420)
     };
@@ -122,9 +161,9 @@ pub async fn get_hotel_name(hotel_id: &str) -> String {
         }
     }
 
-    let url = format!("{REFERRER_PREFIX}{hotel_id}");
+    let url = detail_url(hotel_id);
     let mut name = String::new();
-    if let Ok(bytes) = http::get_bytes(&url, None, TIMEOUT).await {
+    if let Ok(bytes) = http::get_bytes(&url, Some(http::PC_ORIGIN_URL), TIMEOUT).await {
         let slice = &bytes[..bytes.len().min(MAX_TITLE_SCAN_BYTES)];
         let html = String::from_utf8_lossy(slice);
         name = extract_hotel_name(&html);
@@ -154,17 +193,23 @@ fn extract_hotel_name(html: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&#39;", "'");
     let text = decoded.trim();
-    const PREFIX: &str = "携程酒店-";
-    let Some(idx) = text.find(PREFIX) else {
-        return String::new();
-    };
-    let rest = &text[idx + PREFIX.len()..];
-    let trimmed = if let Some(end) = rest.find("预订") {
-        if end > 0 { &rest[..end] } else { rest }
-    } else {
-        rest
-    };
-    trimmed.trim().to_string()
+    const H5_PREFIX: &str = "携程酒店-";
+    if let Some(idx) = text.find(H5_PREFIX) {
+        let rest = &text[idx + H5_PREFIX.len()..];
+        let trimmed = rest
+            .find("预订")
+            .filter(|&end| end > 0)
+            .map(|end| &rest[..end])
+            .unwrap_or(rest);
+        return trimmed.trim().to_string();
+    }
+    if let Some(end) = text.find("预订").filter(|&end| end > 0) {
+        return text[..end].trim().to_string();
+    }
+    if let Some(end) = text.find("【携程酒店】").filter(|&end| end > 0) {
+        return text[..end].trim().to_string();
+    }
+    String::new()
 }
 
 pub async fn get_rooms(
@@ -173,36 +218,70 @@ pub async fn get_rooms(
     check_out: NaiveDate,
     include_images: bool,
 ) -> Result<Vec<HotelRoom>, String> {
+    get_rooms_inner(hotel_id, check_in, check_out, include_images, false).await
+}
+
+pub async fn get_rooms_for_monitor(
+    hotel_id: &str,
+    check_in: NaiveDate,
+    check_out: NaiveDate,
+    include_images: bool,
+) -> Result<Vec<HotelRoom>, String> {
+    get_rooms_inner(hotel_id, check_in, check_out, include_images, true).await
+}
+
+async fn get_rooms_inner(
+    hotel_id: &str,
+    check_in: NaiveDate,
+    check_out: NaiveDate,
+    include_images: bool,
+    background: bool,
+) -> Result<Vec<HotelRoom>, String> {
     ensure_session(false).await;
-    let _permit = CONCURRENCY_GATE.acquire().await.map_err(|e| e.to_string())?;
-    wait_for_launch_slot().await;
-
-    let (rooms, has_data) =
-        query_rooms(hotel_id, check_in, check_out, None, include_images).await?;
-    if !rooms.is_empty() || has_data {
-        return Ok(rooms);
-    }
-
-    RATE_LIMIT_UNTIL_MS.store(elapsed_ms() + 20_000, AtomicOrd::Release);
-    if !session::is_signed_in() {
-        session::set_runtime_cookie("GUID", &new_guid_hex());
-        ensure_session(true).await;
+    let gate = if background {
+        &BACKGROUND_GATE
     } else {
-        let delay = rand::thread_rng().gen_range(700..=1100);
-        tokio::time::sleep(Duration::from_millis(delay)).await;
-    }
+        &FOREGROUND_GATE
+    };
+    let _permit = gate.acquire().await.map_err(|e| e.to_string())?;
+    wait_for_launch_slot(background).await;
 
-    let retry_cid = new_guid_hex();
-    let (retry_rooms, _) =
-        query_rooms(hotel_id, check_in, check_out, Some(&retry_cid), include_images).await?;
-    Ok(retry_rooms)
+    let res = query_rooms(hotel_id, check_in, check_out, include_images).await;
+    match res {
+        Ok((rooms, has_data)) => {
+            if !rooms.is_empty() || has_data {
+                reset_rate_limit();
+                return Ok(rooms);
+            }
+            record_rate_limit_hit();
+            if background {
+                return Ok(rooms);
+            }
+            let delay = rand::thread_rng().gen_range(700..=1200);
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            if !session::is_signed_in() {
+                ensure_session(true).await;
+            }
+            let (retry_rooms, retry_has_data) =
+                query_rooms(hotel_id, check_in, check_out, include_images).await?;
+            if !retry_rooms.is_empty() || retry_has_data {
+                reset_rate_limit();
+            }
+            Ok(retry_rooms)
+        }
+        Err(e) => {
+            if e.contains("HTTP 403") || e.contains("HTTP 429") {
+                record_rate_limit_hit();
+            }
+            Err(e)
+        }
+    }
 }
 
 async fn query_rooms(
     hotel_id: &str,
     check_in: NaiveDate,
     check_out: NaiveDate,
-    override_cid: Option<&str>,
     include_images: bool,
 ) -> Result<(Vec<HotelRoom>, bool), String> {
     let parsed_id: i64 = hotel_id
@@ -213,21 +292,17 @@ async fn query_rooms(
         .ok_or_else(|| format!("无效的酒店 ID：{hotel_id}"))?;
 
     let guid = session::guid_cookie().unwrap_or_default();
-    let cid = override_cid
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| {
-            if !guid.is_empty() {
-                guid.clone()
-            } else {
-                new_guid_hex()
-            }
-        });
+    let cid = if !guid.is_empty() {
+        guid.as_str()
+    } else {
+        fallback_device_cid()
+    };
+    let trace_guid = if !guid.is_empty() { guid.as_str() } else { cid };
     let check_in_s = check_in.format("%Y%m%d").to_string();
     let check_out_s = check_out.format("%Y%m%d").to_string();
     let payload = RoomRequest {
         head: RequestHead {
-            cid: &cid,
+            cid,
             cver: "999999",
             lang: "01",
             sid: "2611971",
@@ -249,8 +324,7 @@ async fn query_rooms(
         },
     };
     let req_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-    let referrer = format!("{REFERRER_PREFIX}{hotel_id}");
-    let trace_guid = override_cid.unwrap_or(&guid);
+    let referrer = detail_url(hotel_id);
     let url = http::build_trace_url(API_URL, trace_guid);
 
     let body = http::post_json_bytes(
