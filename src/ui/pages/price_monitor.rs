@@ -1,5 +1,5 @@
 use crate::core::{i18n, settings, stores::WatchedRoomRecord};
-use crate::ctrip::rooms::RoomOfferItem;
+use crate::ctrip::{rooms::RoomOfferItem, session};
 use crate::ui::anim::{eval_curve, stagger_entrance, Curve, Tween};
 use crate::ui::gfx::{FontKind, Gfx, Rect, TextAlign, VAlign};
 use crate::ui::state::{
@@ -1798,13 +1798,14 @@ fn draw_watch_list_card(
 
     // 轻量幽灵按钮：监控中平时显示“下次刷新 MM:SS”，悬停/刷新中/未开启监控时上下错位淡入切换为“↻ 立即刷新”
     if st.monitoring || !st.watched_rooms.is_empty() {
+        let signed_in = session::is_signed_in();
         let ref_act = Action::RefreshNow;
-        let enabled = !st.watched_rooms.is_empty() && !st.refreshing_monitor;
+        let enabled = signed_in && !st.watched_rooms.is_empty() && !st.refreshing_monitor;
         let ref_hov = st.hover_action.as_ref() == Some(&ref_act);
         let ref_ht = hits.hover_factor(st.hover_action.as_ref(), &ref_act);
         let ref_prs = st.pressed_action.as_ref() == Some(&ref_act);
 
-        let show_action = ref_hov || st.refreshing_monitor || !st.monitoring;
+        let show_action = ref_hov || st.refreshing_monitor || !st.monitoring || !signed_in;
         if st.refresh_btn_showing_action != show_action {
             let cur_mix = st.refresh_btn_mix.value(now);
             st.refresh_btn_showing_action = show_action;
@@ -1840,10 +1841,11 @@ fn draw_watch_list_card(
             ref_w,
             32.0,
         );
+        st.refresh_btn_anchor = ref_r;
 
         if ref_prs && enabled {
             gfx.fill_round(ref_r, 4.0, pal.subtle_pressed);
-        } else if ref_ht > 0.005 && (enabled || st.refreshing_monitor) {
+        } else if ref_ht > 0.005 && enabled {
             gfx.fill_round(ref_r, 4.0, with_alpha(pal.subtle_hover, ref_ht));
         }
 
@@ -1867,7 +1869,10 @@ fn draw_watch_list_card(
         }
         if ac_alpha > 0.01 {
             let dy = 6.0 * (1.0 - mix);
-            let fg = with_alpha(pal.accent_text, ac_alpha);
+            let fg = with_alpha(
+                if signed_in { pal.accent_text } else { pal.text_disabled },
+                ac_alpha,
+            );
             let (tw, _) = gfx.measure_text(refresh_lbl, FontKind::Caption, None, ref_r.w - 20.0, false);
             let total = 11.0 + 5.0 + tw;
             let sx = ref_r.x + ((ref_r.w - total) * 0.5).max(6.0);
@@ -1891,7 +1896,7 @@ fn draw_watch_list_card(
             );
         }
         gfx.pop_clip();
-        if enabled {
+        if enabled || (!signed_in && !st.watched_rooms.is_empty()) {
             hits.push(ref_r, ref_act);
         }
     }
@@ -2354,6 +2359,7 @@ fn draw_monitor_right_panel(
     let mon_btn_w = (gfx.measure_text(mon_lbl, FontKind::Body, None, desc_w, false).0 + 28.0).clamp(88.0, desc_w);
     let mon_r = Rect::new(c5.x + left_offset, c5.y + 62.0, mon_btn_w, 32.0);
     st.monitor_toggle_anchor = mon_r;
+    let mon_enabled = session::is_signed_in() || st.monitoring;
     draw_button(
         gfx,
         hits,
@@ -2366,12 +2372,15 @@ fn draw_monitor_right_panel(
         } else {
             BtnStyle::Standard
         },
-        true,
+        mon_enabled,
         st.hover_action.as_ref(),
         st.pressed_action.as_ref(),
         Action::ToggleMonitoring,
         4.0,
     );
+    if !mon_enabled {
+        hits.push(mon_r, Action::ToggleMonitoring);
+    }
     gfx.pop_transform_opacity(g5);
 
     gfx.pop_clip();

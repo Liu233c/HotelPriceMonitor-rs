@@ -6,7 +6,7 @@ use reqwest::header::{
     SET_COOKIE, USER_AGENT,
 };
 use reqwest::{Client, Proxy, Response};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -290,8 +290,14 @@ pub async fn post_json_bytes(
                 .await?;
             absorb_response_cookies(&resp);
             let status = resp.status();
+            let ver = resp.version();
             let bytes = resp.bytes().await?.to_vec();
-            logger::info(&format!("[{tag}] HTTP {}; {detail}; responseBytes={}", status, bytes.len()));
+            logger::info(&format!(
+                "[{tag}] {:?} HTTP {}; {detail}; responseBytes={}",
+                ver,
+                status,
+                bytes.len()
+            ));
             if !status.is_success() {
                 logger::warn(&format!("[{tag}] request failed; HTTP {}; {detail}", status));
                 return Err(HttpExecErr::HttpStatus(status.as_u16()));
@@ -327,30 +333,30 @@ where
     F: Fn(Client) -> Fut,
     Fut: std::future::Future<Output = Result<T, HttpExecErr>>,
 {
-    let avail = stores::available_proxy_count();
-    let attempts = if avail > 0 { avail.clamp(1, 3) } else { 0 };
-    let mut tried = HashSet::new();
-
-    for _ in 0..attempts {
-        let Some(node) = stores::acquire_proxy(&tried) else {
-            break;
-        };
-        tried.insert(node.key());
-        if let Ok(client) = get_or_create_client(Some(&node)) {
+    match stores::acquire_session_proxy(session::generation()) {
+        stores::ProxySelection::Disabled => {
+            let direct = get_or_create_client(None)?;
+            action(direct).await.map_err(|e| e.to_message())
+        }
+        stores::ProxySelection::Unavailable => {
+            Err("代理池已启用，但当前没有可用的代理节点。".into())
+        }
+        stores::ProxySelection::Node(node) => {
+            let client = get_or_create_client(Some(&node))?;
             match action(client).await {
                 Ok(v) => {
                     stores::report_proxy_success(&node);
-                    return Ok(v);
+                    Ok(v)
                 }
-                Err(_) => {
-                    stores::report_proxy_failure(&node);
+                Err(e) => {
+                    if matches!(e, HttpExecErr::Reqwest(_)) {
+                        stores::report_proxy_failure(&node);
+                    }
+                    Err(e.to_message())
                 }
             }
         }
     }
-
-    let direct = get_or_create_client(None)?;
-    action(direct).await.map_err(|e| e.to_message())
 }
 
 pub fn build_trace_url(endpoint: &str, guid: &str) -> String {

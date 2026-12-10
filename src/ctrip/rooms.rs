@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrd},
+    atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrd},
     Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
@@ -25,8 +25,6 @@ static SESSION_GATE: AsyncMutex<()> = AsyncMutex::const_new(());
 static SESSION_INIT: AtomicBool = AtomicBool::new(false);
 static START_TIME: OnceLock<Instant> = OnceLock::new();
 static NEXT_ALLOWED_MS: AtomicU64 = AtomicU64::new(0);
-static RATE_LIMIT_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
-static BACKOFF_STREAK: AtomicU32 = AtomicU32::new(0);
 static HOTEL_NAME_CACHE: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
 
 fn elapsed_ms() -> u64 {
@@ -45,26 +43,6 @@ fn fallback_device_cid() -> &'static str {
             format!("0903{tail}")
         })
         .as_str()
-}
-
-fn record_rate_limit_hit() {
-    let prev = BACKOFF_STREAK.fetch_add(1, AtomicOrd::AcqRel);
-    let exp = prev.min(4);
-    let base_sec = 20u64.saturating_mul(1u64 << exp).min(300);
-    let jitter_pct = rand::thread_rng().gen_range(85..=115) as u64;
-    let wait_ms = (base_sec * 1000 * jitter_pct) / 100;
-    let until = elapsed_ms().saturating_add(wait_ms);
-    let cur = RATE_LIMIT_UNTIL_MS.load(AtomicOrd::Acquire);
-    if until > cur {
-        RATE_LIMIT_UNTIL_MS.store(until, AtomicOrd::Release);
-    }
-}
-
-fn reset_rate_limit() {
-    if BACKOFF_STREAK.load(AtomicOrd::Relaxed) != 0 {
-        BACKOFF_STREAK.store(0, AtomicOrd::Release);
-    }
-    RATE_LIMIT_UNTIL_MS.store(0, AtomicOrd::Release);
 }
 
 #[derive(Serialize)]
@@ -116,26 +94,7 @@ async fn ensure_session(force: bool) {
 }
 
 async fn wait_for_launch_slot(background: bool) {
-    let now = elapsed_ms();
-    let rate_limited = now < RATE_LIMIT_UNTIL_MS.load(AtomicOrd::Acquire);
-    let multi_proxy = stores::available_proxy_count() >= 2;
-    let (min_gap, max_gap) = if rate_limited {
-        if background {
-            (1800, 3200)
-        } else {
-            (1100, 1700)
-        }
-    } else if background {
-        if multi_proxy {
-            (280, 550)
-        } else {
-            (750, 1600)
-        }
-    } else if multi_proxy {
-        (90, 160)
-    } else {
-        (240, 420)
-    };
+    let (min_gap, max_gap) = if background { (600, 1200) } else { (240, 420) };
     let gap = rand::thread_rng().gen_range(min_gap..=max_gap) as u64;
     let slot = {
         let _g = PACING_GATE.lock().await;
@@ -246,36 +205,17 @@ async fn get_rooms_inner(
     let _permit = gate.acquire().await.map_err(|e| e.to_string())?;
     wait_for_launch_slot(background).await;
 
-    let res = query_rooms(hotel_id, check_in, check_out, include_images).await;
-    match res {
-        Ok((rooms, has_data)) => {
-            if !rooms.is_empty() || has_data {
-                reset_rate_limit();
-                return Ok(rooms);
-            }
-            record_rate_limit_hit();
-            if background {
-                return Ok(rooms);
-            }
-            let delay = rand::thread_rng().gen_range(700..=1200);
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-            if !session::is_signed_in() {
-                ensure_session(true).await;
-            }
-            let (retry_rooms, retry_has_data) =
-                query_rooms(hotel_id, check_in, check_out, include_images).await?;
-            if !retry_rooms.is_empty() || retry_has_data {
-                reset_rate_limit();
-            }
-            Ok(retry_rooms)
-        }
-        Err(e) => {
-            if e.contains("HTTP 403") || e.contains("HTTP 429") {
-                record_rate_limit_hit();
-            }
-            Err(e)
-        }
+    let (rooms, has_data) = query_rooms(hotel_id, check_in, check_out, include_images).await?;
+    if !rooms.is_empty() || has_data || background {
+        return Ok(rooms);
     }
+    let delay = rand::thread_rng().gen_range(700..=1100);
+    tokio::time::sleep(Duration::from_millis(delay)).await;
+    if !session::is_signed_in() {
+        ensure_session(true).await;
+    }
+    let (retry_rooms, _) = query_rooms(hotel_id, check_in, check_out, include_images).await?;
+    Ok(retry_rooms)
 }
 
 async fn query_rooms(
@@ -303,13 +243,13 @@ async fn query_rooms(
     let payload = RoomRequest {
         head: RequestHead {
             cid,
-            cver: "999999",
+            cver: "1.0",
             lang: "01",
-            sid: "2611971",
+            sid: "8888",
             syscode: "09",
             extension: [],
             platform: "PC",
-            aid: "4899",
+            aid: "",
             locale: "zh-CN",
             currency: "CNY",
             timezone: "8",

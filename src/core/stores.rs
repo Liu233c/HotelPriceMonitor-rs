@@ -900,11 +900,20 @@ pub struct ProxyConfig {
     pub nodes: Vec<ProxyNode>,
 }
 
+#[derive(Clone, Debug)]
+pub enum ProxySelection {
+    Disabled,
+    Node(ProxyNode),
+    Unavailable,
+}
+
 struct ProxyPoolState {
     config: ProxyConfig,
     cursor: usize,
     health: HashMap<String, (u32, Instant)>,
     generation: u64,
+    pinned_key: Option<String>,
+    pinned_session_gen: u64,
 }
 
 static PROXY_GATE: OnceLock<Mutex<ProxyPoolState>> = OnceLock::new();
@@ -924,6 +933,8 @@ fn proxy_lock() -> &'static Mutex<ProxyPoolState> {
             cursor: 0,
             health: HashMap::new(),
             generation: 1,
+            pinned_key: None,
+            pinned_session_gen: 0,
         })
     })
 }
@@ -947,6 +958,7 @@ pub fn save_proxy_config(cfg: ProxyConfig) {
     g.config = cfg;
     g.health.clear();
     g.cursor = 0;
+    g.pinned_key = None;
     g.generation = g.generation.wrapping_add(1);
     save_proxy_locked(&g.config);
 }
@@ -954,6 +966,7 @@ pub fn save_proxy_config(cfg: ProxyConfig) {
 pub fn set_proxy_enabled(enabled: bool) {
     let mut g = proxy_lock().lock().unwrap();
     g.config.enabled = enabled;
+    g.pinned_key = None;
     g.generation = g.generation.wrapping_add(1);
     save_proxy_locked(&g.config);
 }
@@ -961,17 +974,21 @@ pub fn set_proxy_enabled(enabled: bool) {
 pub fn set_proxy_strategy(strategy: ProxyStrategy) {
     let mut g = proxy_lock().lock().unwrap();
     g.config.strategy = strategy;
+    g.pinned_key = None;
     g.generation = g.generation.wrapping_add(1);
     save_proxy_locked(&g.config);
 }
 
-pub fn available_proxy_count() -> usize {
-    let g = proxy_lock().lock().unwrap();
+fn select_session_proxy(g: &mut ProxyPoolState, session_gen: u64, now: Instant) -> ProxySelection {
     if !g.config.enabled {
-        return 0;
+        return ProxySelection::Disabled;
     }
-    let now = Instant::now();
-    g.config
+    if g.pinned_session_gen != session_gen {
+        g.pinned_key = None;
+        g.pinned_session_gen = session_gen;
+    }
+    let usable: Vec<ProxyNode> = g
+        .config
         .nodes
         .iter()
         .filter(|n| n.is_valid())
@@ -980,42 +997,36 @@ pub fn available_proxy_count() -> usize {
                 .get(&n.key())
                 .is_none_or(|&(fails, until)| fails < 2 || until <= now)
         })
-        .count()
-}
-
-pub fn acquire_proxy(exclude_keys: &HashSet<String>) -> Option<ProxyNode> {
-    let mut g = proxy_lock().lock().unwrap();
-    if !g.config.enabled {
-        return None;
-    }
-    let now = Instant::now();
-    let usable: Vec<ProxyNode> = g
-        .config
-        .nodes
-        .iter()
-        .filter(|n| n.is_valid() && !exclude_keys.contains(&n.key()))
-        .filter(|n| {
-            g.health
-                .get(&n.key())
-                .is_none_or(|&(fails, until)| fails < 2 || until <= now)
-        })
         .cloned()
         .collect();
     if usable.is_empty() {
-        return None;
+        g.pinned_key = None;
+        return ProxySelection::Unavailable;
     }
-    match g.config.strategy {
+    if let Some(ref pk) = g.pinned_key {
+        if let Some(existing) = usable.iter().find(|n| n.key() == *pk) {
+            return ProxySelection::Node(existing.clone());
+        }
+    }
+    let chosen = match g.config.strategy {
         ProxyStrategy::Random => {
             let idx = rand::thread_rng().gen_range(0..usable.len());
-            Some(usable[idx].clone())
+            usable[idx].clone()
         }
-        ProxyStrategy::Failover => Some(usable[0].clone()),
+        ProxyStrategy::Failover => usable[0].clone(),
         ProxyStrategy::RoundRobin => {
             let idx = g.cursor % usable.len();
             g.cursor = (g.cursor + 1) % usable.len().max(1);
-            Some(usable[idx].clone())
+            usable[idx].clone()
         }
-    }
+    };
+    g.pinned_key = Some(chosen.key());
+    ProxySelection::Node(chosen)
+}
+
+pub fn acquire_session_proxy(session_gen: u64) -> ProxySelection {
+    let mut g = proxy_lock().lock().unwrap();
+    select_session_proxy(&mut g, session_gen, Instant::now())
 }
 
 pub fn report_proxy_success(node: &ProxyNode) {
@@ -1026,10 +1037,18 @@ pub fn report_proxy_success(node: &ProxyNode) {
 pub fn report_proxy_failure(node: &ProxyNode) {
     let mut g = proxy_lock().lock().unwrap();
     let key = node.key();
-    let entry = g.health.entry(key).or_insert((0, Instant::now()));
-    entry.0 = entry.0.saturating_add(1);
-    if entry.0 >= 2 {
-        entry.1 = Instant::now() + Duration::from_secs(180);
+    let becomes_unhealthy = {
+        let entry = g.health.entry(key.clone()).or_insert((0, Instant::now()));
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= 2 {
+            entry.1 = Instant::now() + Duration::from_secs(180);
+            true
+        } else {
+            false
+        }
+    };
+    if becomes_unhealthy && g.pinned_key.as_deref() == Some(key.as_str()) {
+        g.pinned_key = None;
     }
 }
 
@@ -1118,4 +1137,61 @@ pub fn export_history_csv_bytes(rows: &[HistoryCsvRow]) -> Vec<u8> {
     let mut bytes = vec![0xEF, 0xBB, 0xBF];
     bytes.extend_from_slice(text.as_bytes());
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_node(host: &str, port: u16) -> ProxyNode {
+        ProxyNode {
+            name: host.to_string(),
+            scheme: ProxyScheme::Http,
+            host: host.to_string(),
+            port,
+            username: String::new(),
+            password_protected: String::new(),
+        }
+    }
+
+    #[test]
+    fn session_proxy_pins_per_generation_and_never_falls_back_direct() {
+        let now = Instant::now();
+        let n1 = mk_node("127.0.0.1", 8001);
+        let n2 = mk_node("127.0.0.1", 8002);
+        let mut st = ProxyPoolState {
+            config: ProxyConfig {
+                enabled: false,
+                strategy: ProxyStrategy::RoundRobin,
+                nodes: vec![n1.clone(), n2.clone()],
+            },
+            cursor: 0,
+            health: HashMap::new(),
+            generation: 1,
+            pinned_key: None,
+            pinned_session_gen: 0,
+        };
+        assert!(matches!(select_session_proxy(&mut st, 1, now), ProxySelection::Disabled));
+
+        st.config.enabled = true;
+        let first = match select_session_proxy(&mut st, 1, now) {
+            ProxySelection::Node(n) => n,
+            other => panic!("expected Node, got {other:?}"),
+        };
+        assert_eq!(first.port, 8001);
+        // Same session generation keeps pinned node even under RoundRobin
+        match select_session_proxy(&mut st, 1, now) {
+            ProxySelection::Node(n) => assert_eq!(n.port, 8001),
+            other => panic!("expected pinned Node, got {other:?}"),
+        }
+        // New session generation clears pin and rotates
+        match select_session_proxy(&mut st, 2, now) {
+            ProxySelection::Node(n) => assert_eq!(n.port, 8002),
+            other => panic!("expected rotated Node, got {other:?}"),
+        }
+        // When no usable nodes exist and proxy pool is enabled, returns Unavailable (never Disabled/direct)
+        st.health.insert(n1.key(), (2, now + Duration::from_secs(60)));
+        st.health.insert(n2.key(), (2, now + Duration::from_secs(60)));
+        assert!(matches!(select_session_proxy(&mut st, 2, now), ProxySelection::Unavailable));
+    }
 }

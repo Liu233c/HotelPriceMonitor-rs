@@ -284,6 +284,7 @@ pub enum TeachingTipKind {
     IntervalRisk,
     LoginPrompt,
     ProxyIncomplete,
+    QueryRateLimit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,7 +340,11 @@ impl TeachingTipState {
     pub fn is_light_dismiss(&self) -> bool {
         matches!(
             self.active,
-            Some(TeachingTipKind::LoginPrompt | TeachingTipKind::ProxyIncomplete)
+            Some(
+                TeachingTipKind::LoginPrompt
+                    | TeachingTipKind::ProxyIncomplete
+                    | TeachingTipKind::QueryRateLimit
+            )
         )
     }
 }
@@ -567,6 +572,7 @@ pub enum ModalKind {
     ClearHistoryConfirm,
     ClearPriceDropsConfirm,
     SessionExpired,
+    FetchFailureWarning { count: u32, detail: String, paused_monitor: bool },
     ExpiredRoomsCleaned { summary: String },
     ConvertToPrice { key: String, hotel: String, room: String, stay: String, price: String, offer_details: String, offer: HotelRoom },
     ConvertToAvailability { key: String, hotel: String, room: String, stay: String },
@@ -619,6 +625,7 @@ pub enum AppEvent {
     MonitorRefreshDone {
         version: u64,
         results: Vec<MonitorGroupResult>,
+        next_delay: Option<Duration>,
     },
     ProxyTestDone {
         index: usize,
@@ -715,6 +722,8 @@ pub struct AppState {
     pub settings_scroll_target: f32,
     pub settings_scroll_max: f32,
     pub accounts_overflow_scroll: f32,
+    pub accounts_scroll_target: f32,
+    pub accounts_scroll_max: f32,
 
     // Query View
     pub hotel_search_text: String,
@@ -724,6 +733,7 @@ pub struct AppState {
     pub check_in: NaiveDate,
     pub check_out: NaiveDate,
     pub query_version: u64,
+    pub last_room_query_at: Option<Instant>,
     pub fetching_rooms: bool,
     pub exiting_cards: bool,
     pub exit_start: Instant,
@@ -754,6 +764,7 @@ pub struct AppState {
     pub refreshing_monitor: bool,
     pub monitor_version: u64,
     pub next_refresh_at: Instant,
+    pub consecutive_fetch_failures: u32,
     pub watched_rooms: Vec<WatchedRoomRecord>,
     pub selected_watched_idx: Option<usize>,
     pub expected_price_text: String,
@@ -806,6 +817,7 @@ pub struct AppState {
     pub fetch_btn_anchor: Rect,
     pub monitor_tab_anchor: Rect,
     pub monitor_toggle_anchor: Rect,
+    pub refresh_btn_anchor: Rect,
     pub proxy_host_anchor: Rect,
     pub teaching_tip: TeachingTipState,
     pub onboarding_active: bool,
@@ -901,6 +913,8 @@ impl AppState {
             settings_scroll_target: 0.0,
             settings_scroll_max: 0.0,
             accounts_overflow_scroll: 0.0,
+            accounts_scroll_target: 0.0,
+            accounts_scroll_max: 0.0,
             hotel_search_text: String::new(),
             hotel_id_text: String::new(),
             selected_hotel_id: String::new(),
@@ -908,6 +922,7 @@ impl AppState {
             check_in: today,
             check_out: tomorrow,
             query_version: 0,
+            last_room_query_at: None,
             fetching_rooms: false,
             exiting_cards: false,
             exit_start: Instant::now(),
@@ -936,6 +951,7 @@ impl AppState {
             refreshing_monitor: false,
             monitor_version: 0,
             next_refresh_at: Instant::now(),
+            consecutive_fetch_failures: 0,
             watched_rooms: cfg,
             selected_watched_idx,
             expected_price_text: exp_text,
@@ -980,6 +996,7 @@ impl AppState {
             fetch_btn_anchor: Rect::default(),
             monitor_tab_anchor: Rect::default(),
             monitor_toggle_anchor: Rect::default(),
+            refresh_btn_anchor: Rect::default(),
             proxy_host_anchor: Rect::default(),
             teaching_tip: TeachingTipState::default(),
             onboarding_active: false,
@@ -1009,6 +1026,7 @@ impl AppState {
             (&mut self.push_scroll, &mut self.push_scroll_target, self.push_scroll_max),
             (&mut self.history_scroll, &mut self.history_scroll_target, self.history_scroll_max),
             (&mut self.settings_scroll, &mut self.settings_scroll_target, self.settings_scroll_max),
+            (&mut self.accounts_overflow_scroll, &mut self.accounts_scroll_target, self.accounts_scroll_max),
         ] {
             *target = target.clamp(0.0, max_v);
             let diff = *target - *cur;
@@ -1145,6 +1163,7 @@ impl AppState {
             },
             NavPage::Accounts => {
                 self.accounts_overflow_scroll = 0.0;
+                self.accounts_scroll_target = 0.0;
             }
             NavPage::Push => {
                 self.push_scroll = 0.0;
@@ -1344,7 +1363,12 @@ impl AppState {
         self.profile_flyout.set_open(false);
         if matches!(
             self.teaching_tip.active,
-            Some(TeachingTipKind::IntervalRisk | TeachingTipKind::LoginPrompt | TeachingTipKind::ProxyIncomplete)
+            Some(
+                TeachingTipKind::IntervalRisk
+                    | TeachingTipKind::LoginPrompt
+                    | TeachingTipKind::ProxyIncomplete
+                    | TeachingTipKind::QueryRateLimit
+            )
         ) {
             self.teaching_tip.close();
         }

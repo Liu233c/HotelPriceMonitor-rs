@@ -2,7 +2,7 @@ use crate::core::{app_data_dir, atomic_write_bytes, dpapi, settings, strip_utf8_
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
@@ -223,6 +223,47 @@ fn persist_locked(st: &SessionState) -> bool {
     ok
 }
 
+const LEAKABLE_TRACKING_COOKIES: &[&str] = &[
+    "guid",
+    "_rguid",
+    "_bfa",
+    "_bfs",
+    "_bfi",
+    "_rsg",
+    "_rdg",
+    "_rf1",
+    "mkt_ckid",
+    "mkt_pagesource",
+    "union",
+    "_abtest_userid",
+    "ubt_vid",
+    "_ubtstatus",
+    "session",
+];
+
+fn sanitize_cross_account_cookies(accounts: &mut [StoredAccount]) -> bool {
+    if accounts.len() < 2 {
+        return false;
+    }
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut changed = false;
+    for acc in accounts.iter_mut() {
+        let before = acc.cookies.len();
+        acc.cookies.retain(|c| {
+            let name_low = c.name.to_ascii_lowercase();
+            let val_trim = c.value.trim();
+            if val_trim.is_empty() || !LEAKABLE_TRACKING_COOKIES.contains(&name_low.as_str()) {
+                return true;
+            }
+            seen.insert((name_low, val_trim.to_string()))
+        });
+        if acc.cookies.len() != before {
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn init_session_state() -> SessionState {
     let mut st = SessionState::default();
     let acc_path = accounts_file();
@@ -242,6 +283,7 @@ fn init_session_state() -> SessionState {
                     acc.id = new_hex_id();
                 }
             }
+            let sanitized = sanitize_cross_account_cookies(&mut store.accounts);
             st.accounts = store.accounts;
             let active_idx = st
                 .accounts
@@ -253,7 +295,7 @@ fn init_session_state() -> SessionState {
                 let active_clone = st.accounts[i].clone();
                 load_account_into_runtime(&mut st, &active_clone);
             }
-            if is_plain != !settings::get().encrypt_cookies {
+            if sanitized || is_plain != !settings::get().encrypt_cookies {
                 persist_locked(&st);
             }
             return st;
@@ -433,26 +475,38 @@ pub fn absorb_set_cookie_headers(headers: &[&str]) {
             .runtime_cookies
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("cticket") && !v.value.trim().is_empty());
+        let had_guid = s
+            .runtime_cookies
+            .iter()
+            .any(|(k, cur)| k.eq_ignore_ascii_case("GUID") && !cur.value.trim().is_empty());
+        let mut persist_new_guid: Option<StoredCookie> = None;
+
         for (n, v) in updates {
-            if signed_in
-                && n.eq_ignore_ascii_case("GUID")
-                && s.runtime_cookies
-                    .iter()
-                    .any(|(k, cur)| k.eq_ignore_ascii_case("GUID") && !cur.value.trim().is_empty())
-            {
+            let is_guid = n.eq_ignore_ascii_case("GUID");
+            if signed_in && is_guid && had_guid {
                 continue;
             }
-            s.runtime_cookies.insert(
-                n.clone(),
-                StoredCookie {
-                    name: n,
-                    value: v,
-                    path: "/".to_string(),
-                    expires: default_expires(),
-                    secure: false,
-                    http_only: false,
-                },
-            );
+            let sc = StoredCookie {
+                name: n.clone(),
+                value: v,
+                path: "/".to_string(),
+                expires: default_expires(),
+                secure: false,
+                http_only: false,
+            };
+            if signed_in && is_guid && !had_guid {
+                persist_new_guid = Some(sc.clone());
+            }
+            s.runtime_cookies.insert(n, sc);
+        }
+
+        if let Some(guid_cookie) = persist_new_guid {
+            let active_id = s.active_account_id.clone();
+            if let Some(acc) = s.accounts.iter_mut().find(|a| a.id == active_id) {
+                acc.cookies.retain(|c| !c.name.eq_ignore_ascii_case("GUID"));
+                acc.cookies.push(guid_cookie);
+                persist_locked(&s);
+            }
         }
     }
 }
@@ -490,12 +544,14 @@ fn find_matching_account(accounts: &[StoredAccount], cookies: &[StoredCookie]) -
     None
 }
 
-/// Returns `(saved_ok, session_changed, accounts_changed)`
-pub fn replace_cookies(cookies: Vec<StoredCookie>, create_new_slot: bool) -> (bool, bool, bool) {
+fn replace_cookies_in_state(
+    s: &mut SessionState,
+    cookies: Vec<StoredCookie>,
+    create_new_slot: bool,
+) -> (bool, bool, bool) {
     let has_ticket = cookies
         .iter()
         .any(|c| c.name.eq_ignore_ascii_case("cticket") && !c.value.trim().is_empty());
-    let mut s = lock().write().unwrap();
     let mut accounts_changed = false;
 
     if create_new_slot {
@@ -514,7 +570,7 @@ pub fn replace_cookies(cookies: Vec<StoredCookie>, create_new_slot: bool) -> (bo
         s.active_account_id = s.accounts[idx].id.clone();
         accounts_changed = true;
     } else {
-        let idx_opt = s
+        let Some(idx) = s
             .accounts
             .iter()
             .position(|a| a.id == s.active_account_id)
@@ -533,10 +589,11 @@ pub fn replace_cookies(cookies: Vec<StoredCookie>, create_new_slot: bool) -> (bo
                 s.active_account_id = s.accounts[found].id.clone();
                 accounts_changed = true;
                 Some(found)
-            });
-        if let Some(idx) = idx_opt {
-            s.accounts[idx].cookies = cookies.clone();
-        }
+            })
+        else {
+            return (false, false, false);
+        };
+        s.accounts[idx].cookies = cookies.clone();
     }
 
     s.runtime_cookies.clear();
@@ -544,11 +601,8 @@ pub fn replace_cookies(cookies: Vec<StoredCookie>, create_new_slot: bool) -> (bo
         s.runtime_cookies.insert(c.name.clone(), c.clone());
     }
     s.restored_cookie_count = cookies.len();
-    let saved = persist_locked(&s);
-    if cookies
-        .iter()
-        .any(|c| c.name.eq_ignore_ascii_case("cticket") && !c.value.trim().is_empty())
-    {
+    let saved = persist_locked(s);
+    if has_ticket {
         s.expired_on_load = false;
     }
     let sig = build_auth_signature(&cookies);
@@ -558,6 +612,12 @@ pub fn replace_cookies(cookies: Vec<StoredCookie>, create_new_slot: bool) -> (bo
     }
     s.generation = s.generation.wrapping_add(1);
     (saved, session_changed, accounts_changed)
+}
+
+/// Returns `(saved_ok, session_changed, accounts_changed)`
+pub fn replace_cookies(cookies: Vec<StoredCookie>, create_new_slot: bool) -> (bool, bool, bool) {
+    let mut s = lock().write().unwrap();
+    replace_cookies_in_state(&mut s, cookies, create_new_slot)
 }
 
 pub fn switch_account(account_id: &str) -> bool {
@@ -629,4 +689,69 @@ pub fn update_active_profile(nickname: &str, avatar_url: &str, level: &str) -> b
 pub fn repersist() -> bool {
     let s = lock().read().unwrap();
     persist_locked(&s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_cookie(name: &str, value: &str) -> StoredCookie {
+        StoredCookie {
+            name: name.to_string(),
+            value: value.to_string(),
+            path: "/".to_string(),
+            expires: default_expires(),
+            secure: false,
+            http_only: false,
+        }
+    }
+
+    #[test]
+    fn sanitize_strips_leaked_tracking_cookies_preserving_auth_and_locale() {
+        let mut accounts = vec![
+            StoredAccount {
+                id: "acc1".into(),
+                cookies: vec![
+                    mk_cookie("cticket", "ticket_1"),
+                    mk_cookie("GUID", "09030000111122223333"),
+                    mk_cookie("_bfa", "1.1000.1"),
+                    mk_cookie("ibusite", "CN"),
+                ],
+                ..Default::default()
+            },
+            StoredAccount {
+                id: "acc2".into(),
+                cookies: vec![
+                    mk_cookie("cticket", "ticket_2"),
+                    mk_cookie("GUID", "09030000111122223333"), // leaked from acc1
+                    mk_cookie("_bfa", "1.1000.1"),             // leaked from acc1
+                    mk_cookie("_RGUID", "unique_rguid_2"),
+                    mk_cookie("ibusite", "CN"),                // shared locale stays
+                ],
+                ..Default::default()
+            },
+        ];
+
+        assert!(sanitize_cross_account_cookies(&mut accounts));
+        assert!(accounts[0].cookies.iter().any(|c| c.name == "GUID"));
+        assert!(!accounts[1].cookies.iter().any(|c| c.name == "GUID"));
+        assert!(!accounts[1].cookies.iter().any(|c| c.name == "_bfa"));
+        assert!(accounts[1].cookies.iter().any(|c| c.name == "_RGUID"));
+        assert!(accounts[1].cookies.iter().any(|c| c.name == "cticket"));
+        assert!(accounts[1].cookies.iter().any(|c| c.name == "ibusite"));
+        assert!(!sanitize_cross_account_cookies(&mut accounts));
+    }
+
+    #[test]
+    fn replace_cookies_ignores_anonymous_cookies_when_signed_out() {
+        let mut st = SessionState::default();
+        let anon_cookies = vec![
+            mk_cookie("GUID", "09030000111122223333"),
+            mk_cookie("ibusite", "CN"),
+        ];
+        assert_eq!(replace_cookies_in_state(&mut st, anon_cookies, false), (false, false, false));
+        assert!(st.accounts.is_empty());
+        assert!(st.runtime_cookies.is_empty());
+        assert_eq!(st.restored_cookie_count, 0);
+    }
 }

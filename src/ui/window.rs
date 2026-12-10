@@ -18,12 +18,13 @@ use crate::ui::state::{
 use crate::ui::text_input::{InputId, NativeEditHost, WM_EDIT_BLUR, WM_EDIT_REDRAW, WM_EDIT_SPECIAL_KEY};
 use crate::ui::theme::{palette, resolve_is_dark, with_alpha, ThemePalette};
 use crate::webview::{
-    WebViewHost, WM_WEBVIEW_EVENT, WV_EVT_COOKIES_READY, WV_EVT_FAILED, WV_EVT_NAV_DONE,
-    WV_EVT_READY, WV_EVT_SNAPSHOT_READY,
+    self, WebViewHost, WM_WEBVIEW_EVENT, WV_EVT_COOKIES_READY, WV_EVT_FAILED, WV_EVT_NAV_DONE,
+    WV_EVT_READY, WV_EVT_SNAPSHOT_READY, WvCookiesPayload, WvSnapshotPayload,
 };
 use chrono::{Datelike, Local, NaiveDate};
+use rand::seq::SliceRandom;
 use rand::Rng;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -330,7 +331,20 @@ impl MainWindow {
 
         let pal = palette(st.is_dark);
         let edit_host = NativeEditHost::new(hwnd, dpi, &pal);
-        let webview = WebViewHost::new(hwnd);
+        let valid_ids: Vec<String> = session::get_saved_accounts()
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        webview::cleanup_unused_profiles(&valid_ids);
+        let init_profile = {
+            let aid = session::active_account_id();
+            if aid.is_empty() {
+                webview::new_ephemeral_profile_key()
+            } else {
+                aid
+            }
+        };
+        let webview = WebViewHost::new(hwnd, init_profile);
         let tray = TrayManager::new(hwnd);
         st.rt.spawn_blocking(|| {
             toast::prewarm_registration();
@@ -910,7 +924,17 @@ impl MainWindow {
                                 self.st.settings_scroll_target = (prev + step).clamp(0.0, self.st.settings_scroll_max);
                                 dirty = (self.st.settings_scroll_target - self.st.settings_scroll).abs() > 0.1;
                             }
-                            NavPage::Accounts => {}
+                            NavPage::Accounts => {
+                                if session::is_signed_in() && !self.st.adding_account {
+                                    let prev = self.st.accounts_scroll_target;
+                                    self.st.accounts_scroll_target =
+                                        (prev + step).clamp(0.0, self.st.accounts_scroll_max);
+                                    dirty = (self.st.accounts_scroll_target
+                                        - self.st.accounts_overflow_scroll)
+                                        .abs()
+                                        > 0.1;
+                                }
+                            }
                         }
                     }
                     if dirty {
@@ -1007,32 +1031,40 @@ impl MainWindow {
                         }
                         WV_EVT_FAILED => {}
                         WV_EVT_NAV_DONE => {
-                            self.webview.nav_completed = true;
-                            if self.webview.visible && !self.st.has_blocking_overlay() {
-                                self.webview.capture_snapshot();
-                            }
-                            if !self.st.adding_account && session::is_signed_in() {
-                                self.webview.poll_cookies();
-                            } else if self.st.adding_account {
-                                self.webview.poll_cookies();
+                            if lparam.0 as u64 == self.webview.env_generation {
+                                self.webview.nav_completed = true;
+                                if self.webview.visible && !self.st.has_blocking_overlay() {
+                                    self.webview.capture_snapshot();
+                                }
+                                if !self.st.adding_account && session::is_signed_in() {
+                                    self.webview.poll_cookies();
+                                } else if self.st.adding_account {
+                                    self.webview.poll_cookies();
+                                }
                             }
                         }
                         WV_EVT_COOKIES_READY => {
                             if lparam.0 != 0 {
-                                let boxed = Box::from_raw(lparam.0 as *mut Vec<session::StoredCookie>);
-                                self.on_webview_cookies(*boxed);
+                                let boxed = Box::from_raw(lparam.0 as *mut WvCookiesPayload);
+                                if boxed.gen == self.webview.env_generation {
+                                    self.on_webview_cookies(boxed.cookies);
+                                }
                             }
                         }
                         WV_EVT_SNAPSHOT_READY => {
-                            self.webview.snapshot_in_flight = false;
                             if lparam.0 != 0 {
-                                let boxed = Box::from_raw(lparam.0 as *mut Vec<u8>);
-                                if !boxed.is_empty() {
-                                    self.st.webview_snapshot = self.gfx.decode_bitmap_from_bytes(&boxed);
+                                let boxed = Box::from_raw(lparam.0 as *mut WvSnapshotPayload);
+                                if boxed.gen == self.webview.env_generation {
+                                    self.webview.snapshot_in_flight = false;
+                                    if !boxed.png.is_empty() {
+                                        self.st.webview_snapshot = self.gfx.decode_bitmap_from_bytes(&boxed.png);
+                                    }
+                                    if let Some((modal, _)) = self.st.pending_modal_after_snapshot.take() {
+                                        self.st.show_modal(modal);
+                                    }
                                 }
-                            }
-                            if let Some((modal, _)) = self.st.pending_modal_after_snapshot.take() {
-                                self.st.show_modal(modal);
+                            } else {
+                                self.webview.snapshot_in_flight = false;
                             }
                         }
                         _ => {}
@@ -1168,7 +1200,17 @@ impl MainWindow {
             }
         }
 
+        if self.st.teaching_tip.active == Some(TeachingTipKind::QueryRateLimit)
+            && self
+                .st
+                .last_room_query_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+        {
+            self.st.teaching_tip.close();
+        }
+
         if self.st.monitoring
+            || self.st.teaching_tip.active == Some(TeachingTipKind::QueryRateLimit)
             || growl_anim
             || self.st.growl.items.len() != prev_len
             || self.st.pending_modal_after_snapshot.is_some()
@@ -2201,9 +2243,11 @@ impl MainWindow {
                     self.st.adding_account = false;
                     self.st.add_account_started_at = None;
                     self.st.webview_snapshot = None;
-                    if self.webview.ready {
-                        self.webview.restore_session_cookies();
-                        self.webview.navigate_accounts();
+                    if session::is_signed_in() {
+                        let aid = session::active_account_id();
+                        self.webview.switch_profile(&aid, false);
+                    } else {
+                        self.webview.switch_profile(&webview::new_ephemeral_profile_key(), true);
                     }
                 }
             }
@@ -2222,8 +2266,8 @@ impl MainWindow {
             Action::AccountSwitch(id) | Action::ProfileFlyoutSwitch(id) => {
                 self.st.profile_flyout.set_open(false);
                 if session::switch_account(&id) {
-                    self.webview.restore_session_cookies();
-                    self.webview.navigate_accounts();
+                    self.st.consecutive_fetch_failures = 0;
+                    self.webview.switch_profile(&id, false);
                     self.start_load_profile();
                     let label = session::get_active_account()
                         .map(|a| if a.nickname.is_empty() { a.id } else { a.nickname })
@@ -2479,29 +2523,48 @@ impl MainWindow {
             ModalKind::SignOutConfirm => {
                 let active_id = session::active_account_id();
                 if !active_id.is_empty() {
+                    self.st.consecutive_fetch_failures = 0;
+                    self.webview.close();
+                    webview::remove_profile_dir(&active_id);
                     let (_rm, switched, cleared) = session::remove_account(&active_id);
                     if switched {
-                        self.webview.restore_session_cookies();
-                        self.webview.navigate_accounts();
+                        let next_id = session::active_account_id();
+                        self.webview.switch_profile(&next_id, false);
                         self.start_load_profile();
                     } else if cleared {
+                        if self.st.monitoring {
+                            self.stop_monitoring();
+                        }
                         self.st.profile = None;
-                        self.webview.clear_cookies();
-                        self.webview.navigate_accounts();
+                        self.webview.switch_profile(
+                            &webview::new_ephemeral_profile_key(),
+                            self.st.active_page == NavPage::Accounts,
+                        );
                     }
                 }
             }
             ModalKind::RemoveAccountConfirm { id, .. } => {
+                if self.webview.active_profile_key == id {
+                    self.webview.close();
+                }
+                webview::remove_profile_dir(&id);
                 let (rm, switched, cleared) = session::remove_account(&id);
                 if rm {
                     if switched {
-                        self.webview.restore_session_cookies();
-                        self.webview.navigate_accounts();
+                        self.st.consecutive_fetch_failures = 0;
+                        let next_id = session::active_account_id();
+                        self.webview.switch_profile(&next_id, false);
                         self.start_load_profile();
                     } else if cleared {
+                        if self.st.monitoring {
+                            self.stop_monitoring();
+                        }
+                        self.st.consecutive_fetch_failures = 0;
                         self.st.profile = None;
-                        self.webview.clear_cookies();
-                        self.webview.navigate_accounts();
+                        self.webview.switch_profile(
+                            &webview::new_ephemeral_profile_key(),
+                            self.st.active_page == NavPage::Accounts,
+                        );
                     }
                 }
             }
@@ -2517,7 +2580,7 @@ impl MainWindow {
                 stores::clear_price_drops();
                 self.st.price_drops.clear();
             }
-            ModalKind::SessionExpired => {
+            ModalKind::SessionExpired | ModalKind::FetchFailureWarning { .. } => {
                 self.st.navigate_to(NavPage::Accounts, true);
             }
             ModalKind::ConvertToPrice { key, offer, .. } => {
@@ -2827,9 +2890,6 @@ impl MainWindow {
     }
 
     fn start_fetch_rooms_ex(&mut self, supersede: bool) {
-        if self.st.fetching_rooms && !supersede {
-            return;
-        }
         let hid = self.st.hotel_id_text.trim().to_string();
         if !crate::core::is_digits_only(&hid) || hid.parse::<i64>().unwrap_or(0) <= 0 {
             self.st.status_key = "Price.InvalidHotelId".to_string();
@@ -2845,8 +2905,28 @@ impl MainWindow {
             self.st.status_key = "Price.InvalidDateRange".to_string();
             return;
         }
+        if let Some(last) = self.st.last_room_query_at {
+            if last.elapsed() < Duration::from_secs(30) {
+                self.st.close_popups();
+                let anchor = if self.st.fetch_btn_anchor.w > 0.0 {
+                    self.st.fetch_btn_anchor
+                } else {
+                    self.st.query_card_anchor
+                };
+                self.st.teaching_tip.open(
+                    TeachingTipKind::QueryRateLimit,
+                    anchor,
+                    TeachingTipPlacement::Bottom,
+                );
+                return;
+            }
+        }
+        if self.st.fetching_rooms && !supersede {
+            return;
+        }
 
         self.st.close_popups();
+        self.st.last_room_query_at = Some(Instant::now());
         self.st.query_version = self.st.query_version.wrapping_add(1);
         let ver = self.st.query_version;
         let cin = self.st.check_in;
@@ -2925,11 +3005,13 @@ impl MainWindow {
                     self.st.status_key = "Price.NoResults".to_string();
                     self.st.status_count = None;
                     self.st.card_enter_active = false;
+                    self.record_fetch_outcome(false, None);
                 } else {
                     self.st.status_key = "Price.ResultsCount".to_string();
                     self.st.status_count = Some(self.st.group_items.len());
                     self.st.card_enter_start = Instant::now();
                     self.st.card_enter_active = true;
+                    self.record_fetch_outcome(true, None);
                     self.trigger_image_fetches();
                 }
             }
@@ -2950,6 +3032,8 @@ impl MainWindow {
                         }
                         self.st.show_modal(ModalKind::SessionExpired);
                     }
+                } else if !alert::is_session_expired_error(&err) {
+                    self.record_fetch_outcome(false, Some(&err));
                 }
             }
         }
@@ -3209,12 +3293,7 @@ impl MainWindow {
         self.st.add_account_started_at = Some(Instant::now());
         self.st.add_account_old_sig = session::auth_signature();
         self.st.webview_snapshot = None;
-        if self.webview.ready {
-            self.webview.clear_cookies();
-            self.webview.navigate_accounts();
-        } else {
-            self.webview.ensure_started();
-        }
+        self.webview.switch_profile(&webview::new_ephemeral_profile_key(), true);
     }
 
     fn show_modal_preserving_webview(&mut self, modal: ModalKind) {
@@ -3256,14 +3335,22 @@ impl MainWindow {
             self.st.adding_account = false;
             self.st.add_account_started_at = None;
             self.st.webview_snapshot = None;
+            self.st.consecutive_fetch_failures = 0;
+            self.webview.adopt_pending_profile(&session::active_account_id());
             self.st.growl.push(
                 GrowlKind::Success,
                 i18n::get("Account.AddedTitle"),
                 i18n::get("Account.AddedMessage"),
             );
             self.start_load_profile();
-            self.webview.navigate_accounts();
-        } else if !self.st.adding_account && (changed || sig_pre != session::auth_signature()) {
+        } else if !self.st.adding_account
+            && (changed || sig_pre != session::auth_signature())
+            && session::is_signed_in()
+        {
+            if added_slot {
+                self.st.consecutive_fetch_failures = 0;
+                self.webview.adopt_pending_profile(&session::active_account_id());
+            }
             if !saved {
                 self.st.growl.push(
                     GrowlKind::Warning,
@@ -3358,20 +3445,38 @@ impl MainWindow {
         }
     }
 
+    fn stop_monitoring(&mut self) {
+        self.st.monitoring = false;
+        self.st.monitor_version = self.st.monitor_version.wrapping_add(1);
+        if let Some(tx) = self.st.monitor_wake_tx.take() {
+            let _ = tx.send(());
+        }
+        self.tray.update_tooltip(false, self.st.watched_rooms.len());
+        self.tray.refresh_taskbar_badge(false);
+    }
+
     fn toggle_monitoring(&mut self) {
         if self.st.monitoring {
-            self.st.monitoring = false;
-            self.st.monitor_version = self.st.monitor_version.wrapping_add(1);
-            if let Some(tx) = self.st.monitor_wake_tx.take() {
-                let _ = tx.send(());
-            }
-            self.tray.update_tooltip(false, self.st.watched_rooms.len());
-            self.tray.refresh_taskbar_badge(false);
+            self.stop_monitoring();
             self.st.growl.push(
                 GrowlKind::Info,
                 i18n::get("Monitor.StoppedTitle"),
                 i18n::get("Monitor.StoppedMessage"),
             );
+            return;
+        }
+        if !session::is_signed_in() {
+            let (anchor, placement) = if self.st.active_page == NavPage::Monitor
+                && self.st.monitor_subview == MonitorSubView::Monitoring
+                && self.st.monitor_toggle_anchor.w > 0.0
+            {
+                (self.st.monitor_toggle_anchor, TeachingTipPlacement::Top)
+            } else if self.st.query_card_anchor.w > 0.0 {
+                (self.st.query_card_anchor, TeachingTipPlacement::Bottom)
+            } else {
+                (self.st.nav_accounts_anchor, TeachingTipPlacement::Right)
+            };
+            self.st.teaching_tip.open(TeachingTipKind::LoginPrompt, anchor, placement);
             return;
         }
         if self.st.watched_rooms.is_empty() {
@@ -3401,6 +3506,21 @@ impl MainWindow {
     }
 
     fn trigger_manual_refresh(&mut self) {
+        if !session::is_signed_in() {
+            let anchor = if self.st.refresh_btn_anchor.w > 0.0 {
+                self.st.refresh_btn_anchor
+            } else if self.st.monitor_toggle_anchor.w > 0.0 {
+                self.st.monitor_toggle_anchor
+            } else {
+                self.st.nav_accounts_anchor
+            };
+            self.st.teaching_tip.open(
+                TeachingTipKind::LoginPrompt,
+                anchor,
+                TeachingTipPlacement::Bottom,
+            );
+            return;
+        }
         if self.st.refreshing_monitor || self.st.watched_rooms.is_empty() {
             return;
         }
@@ -3411,29 +3531,62 @@ impl MainWindow {
         let rooms_snapshot = stores::get_watched_rooms();
         self.st.rt.spawn(async move {
             let results = execute_monitor_batch(&rooms_snapshot).await;
-            post_event(&tx, hwnd, AppEvent::MonitorRefreshDone { version: ver, results });
+            post_event(&tx, hwnd, AppEvent::MonitorRefreshDone { version: ver, results, next_delay: None });
         });
     }
 
     fn spawn_monitor_loop(&mut self, ver: u64, mut wake_rx: UnboundedReceiver<()>) {
         let tx = self.st.evt_tx.clone();
         let hwnd = self.hwnd.0 as usize;
-        self.st.next_refresh_at = Instant::now() + compute_next_delay();
+        self.st.next_refresh_at = Instant::now();
         self.st.rt.spawn(async move {
-            let first = execute_monitor_batch(&stores::get_watched_rooms()).await;
-            post_event(&tx, hwnd, AppEvent::MonitorRefreshDone { version: ver, results: first });
+            let today = Local::now().date_naive();
             loop {
-                let d = compute_next_delay();
-                tokio::select! {
-                    _ = tokio::time::sleep(d) => {}
-                    _ = wake_rx.recv() => { break; }
-                }
                 let rooms_snapshot = stores::get_watched_rooms();
                 if rooms_snapshot.is_empty() {
+                    let d = compute_next_delay();
+                    tokio::select! {
+                        _ = tokio::time::sleep(d) => {}
+                        _ = wake_rx.recv() => { return; }
+                    }
                     continue;
                 }
-                let batch = execute_monitor_batch(&rooms_snapshot).await;
-                post_event(&tx, hwnd, AppEvent::MonitorRefreshDone { version: ver, results: batch });
+                let groups = collect_shuffled_monitor_groups(&rooms_snapshot);
+                let n = groups.len().max(1);
+                let cycle_ms = compute_next_delay().as_millis() as u64;
+                let base_slot = (cycle_ms / n as u64).max(500);
+                for (hid, cin_s, cout_s) in groups {
+                    let cin = NaiveDate::parse_from_str(&cin_s, "%Y-%m-%d").unwrap_or(today);
+                    let cout = NaiveDate::parse_from_str(&cout_s, "%Y-%m-%d")
+                        .unwrap_or_else(|_| cin.succ_opt().unwrap_or(today));
+                    let res = rooms::get_rooms_for_monitor(&hid, cin, cout, false).await;
+                    let gap_ms = if n <= 1 {
+                        compute_next_delay().as_millis() as u64
+                    } else {
+                        let low = (base_slot * 75 / 100).max(500);
+                        let high = (base_slot * 125 / 100).max(low);
+                        rand::thread_rng().gen_range(low..=high)
+                    };
+                    let gap = Duration::from_millis(gap_ms);
+                    post_event(
+                        &tx,
+                        hwnd,
+                        AppEvent::MonitorRefreshDone {
+                            version: ver,
+                            results: vec![MonitorGroupResult {
+                                hotel_id: hid,
+                                check_in: cin_s,
+                                check_out: cout_s,
+                                res,
+                            }],
+                            next_delay: Some(gap),
+                        },
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(gap) => {}
+                        _ = wake_rx.recv() => { return; }
+                    }
+                }
             }
         });
     }
@@ -3531,13 +3684,57 @@ impl MainWindow {
                         }
                     }
                 }
-                AppEvent::MonitorRefreshDone { version, results } => {
-                    self.st.refreshing_monitor = false;
+                AppEvent::MonitorRefreshDone { version, results, next_delay } => {
+                    if next_delay.is_none() {
+                        self.st.refreshing_monitor = false;
+                    } else if version != self.st.monitor_version {
+                        continue;
+                    }
                     if self.st.monitoring && version == self.st.monitor_version {
-                        self.st.next_refresh_at = Instant::now() + compute_next_delay();
+                        if let Some(d) = next_delay {
+                            self.st.next_refresh_at = Instant::now() + d;
+                        }
                     }
                     self.process_monitor_results(results);
                 }
+            }
+        }
+    }
+
+    fn record_fetch_outcome(&mut self, got_data: bool, err_detail: Option<&str>) {
+        if got_data {
+            self.st.consecutive_fetch_failures = 0;
+            return;
+        }
+        self.st.consecutive_fetch_failures = self.st.consecutive_fetch_failures.saturating_add(1);
+        if self.st.consecutive_fetch_failures >= 3 {
+            let count = self.st.consecutive_fetch_failures;
+            self.st.consecutive_fetch_failures = 0;
+            let paused_monitor = if self.st.monitoring {
+                self.stop_monitoring();
+                true
+            } else {
+                false
+            };
+            if paused_monitor {
+                logger::warn("Monitoring auto-paused after 3 consecutive fetch failures.");
+                let title = i18n::get("FetchWarning.NotifyTitle");
+                let msg = i18n::fmt("FetchWarning.NotifyMessage", &[&count.to_string()]);
+                self.st.growl.push(GrowlKind::Warning, title, &msg);
+                let mut toast_payload: Option<(String, String)> = None;
+                alert::dispatch_alert_channels(&self.st.rt, title, &msg, &mut |t, m| {
+                    toast_payload = Some((t.to_string(), m.to_string()));
+                });
+                if let Some((t, m)) = toast_payload {
+                    self.send_windows_toast(&t, &m, "", false);
+                }
+            }
+            if self.st.modal.is_none() {
+                self.show_modal_preserving_webview(ModalKind::FetchFailureWarning {
+                    count,
+                    detail: err_detail.unwrap_or("").to_string(),
+                    paused_monitor,
+                });
             }
         }
     }
@@ -3553,11 +3750,16 @@ impl MainWindow {
         for grp in results {
             match grp.res {
                 Err(e) => {
-                    if alert::is_session_expired_error(&e) && session_err.is_none() {
-                        session_err = Some(e);
+                    if alert::is_session_expired_error(&e) {
+                        if session_err.is_none() {
+                            session_err = Some(e);
+                        }
+                    } else {
+                        self.record_fetch_outcome(false, Some(&e));
                     }
                 }
                 Ok(raw_rooms) => {
+                    self.record_fetch_outcome(!raw_rooms.is_empty(), None);
                     let watched = stores::get_watched_rooms();
                     for mut rec in watched.into_iter().filter(|r| {
                         r.hotel_id == grp.hotel_id && r.check_in == grp.check_in && r.check_out == grp.check_out
@@ -3832,32 +4034,35 @@ fn compute_next_delay() -> Duration {
     Duration::from_millis(ms.max(500))
 }
 
-async fn execute_monitor_batch(rooms_snapshot: &[stores::WatchedRoomRecord]) -> Vec<MonitorGroupResult> {
-    let mut groups: BTreeMap<(String, String, String), ()> = BTreeMap::new();
+fn collect_shuffled_monitor_groups(rooms_snapshot: &[stores::WatchedRoomRecord]) -> Vec<(String, String, String)> {
+    let mut set: BTreeSet<(String, String, String)> = BTreeSet::new();
     for r in rooms_snapshot {
-        groups.insert((r.hotel_id.clone(), r.check_in.clone(), r.check_out.clone()), ());
+        set.insert((r.hotel_id.clone(), r.check_in.clone(), r.check_out.clone()));
     }
+    let mut groups: Vec<_> = set.into_iter().collect();
+    groups.shuffle(&mut rand::thread_rng());
+    groups
+}
+
+async fn execute_monitor_batch(rooms_snapshot: &[stores::WatchedRoomRecord]) -> Vec<MonitorGroupResult> {
+    let groups = collect_shuffled_monitor_groups(rooms_snapshot);
     let today = Local::now().date_naive();
-    let mut handles = Vec::new();
-    for (hid, cin_s, cout_s) in groups.into_keys() {
-        handles.push(tokio::spawn(async move {
-            let cin = NaiveDate::parse_from_str(&cin_s, "%Y-%m-%d").unwrap_or(today);
-            let cout = NaiveDate::parse_from_str(&cout_s, "%Y-%m-%d")
-                .unwrap_or_else(|_| cin.succ_opt().unwrap_or(today));
-            let res = rooms::get_rooms_for_monitor(&hid, cin, cout, false).await;
-            MonitorGroupResult {
-                hotel_id: hid,
-                check_in: cin_s,
-                check_out: cout_s,
-                res,
-            }
-        }));
-    }
-    let mut out = Vec::with_capacity(handles.len());
-    for h in handles {
-        if let Ok(item) = h.await {
-            out.push(item);
+    let mut out = Vec::with_capacity(groups.len());
+    for (idx, (hid, cin_s, cout_s)) in groups.into_iter().enumerate() {
+        if idx > 0 {
+            let pause_ms = rand::thread_rng().gen_range(450..=950);
+            tokio::time::sleep(Duration::from_millis(pause_ms)).await;
         }
+        let cin = NaiveDate::parse_from_str(&cin_s, "%Y-%m-%d").unwrap_or(today);
+        let cout = NaiveDate::parse_from_str(&cout_s, "%Y-%m-%d")
+            .unwrap_or_else(|_| cin.succ_opt().unwrap_or(today));
+        let res = rooms::get_rooms_for_monitor(&hid, cin, cout, false).await;
+        out.push(MonitorGroupResult {
+            hotel_id: hid,
+            check_in: cin_s,
+            check_out: cout_s,
+            res,
+        });
     }
     out
 }

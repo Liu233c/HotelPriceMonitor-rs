@@ -1,6 +1,8 @@
 use crate::core::{app_data_dir, logger};
 use crate::ctrip::session::{self, StoredCookie};
+use rand::Rng;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2Environment, ICoreWebView2Settings2, ICoreWebView2_2,
@@ -40,6 +42,66 @@ pub const WV_EVT_SNAPSHOT_READY: usize = 5;
 const ACCOUNT_URL: &str = "https://m.ctrip.com/webapp/h5myinfo/accounts";
 const HIDE_SCROLLBAR_JS: &str = r#"(function(){const id='__ctrip_hide_outer_scrollbar';const apply=()=>{if(!document.documentElement||document.getElementById(id))return;const s=document.createElement('style');s.id=id;s.textContent='html,body{scrollbar-width:none!important;}html::-webkit-scrollbar,body::-webkit-scrollbar{display:none!important;width:0!important;height:0!important;}';(document.head||document.documentElement).appendChild(s);};apply();document.addEventListener('DOMContentLoaded',apply,{once:true});})();"#;
 
+pub struct WvReadyPayload {
+    pub gen: u64,
+    pub ctrl: ICoreWebView2Controller,
+}
+
+pub struct WvCookiesPayload {
+    pub gen: u64,
+    pub cookies: Vec<StoredCookie>,
+}
+
+pub struct WvSnapshotPayload {
+    pub gen: u64,
+    pub png: Vec<u8>,
+}
+
+fn profiles_root() -> PathBuf {
+    app_data_dir().join("WebView2").join("profiles")
+}
+
+fn is_safe_profile_segment(key: &str) -> bool {
+    !key.is_empty()
+        && !key.contains('/')
+        && !key.contains('\\')
+        && !key.contains("..")
+}
+
+pub fn new_ephemeral_profile_key() -> String {
+    let mut bytes = [0u8; 6];
+    rand::thread_rng().fill(&mut bytes);
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("pending_{hex}")
+}
+
+pub fn remove_profile_dir(profile_key: &str) {
+    let key = profile_key.trim();
+    if !is_safe_profile_segment(key) {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(profiles_root().join(key));
+}
+
+pub fn cleanup_unused_profiles(valid_account_ids: &[String]) {
+    let root = profiles_root();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let path = ent.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with("pending_") || !valid_account_ids.iter().any(|id| id == name) {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
 pub struct WebViewHost {
     parent_hwnd: HWND,
     pub host_hwnd: HWND,
@@ -54,10 +116,12 @@ pub struct WebViewHost {
     pub last_rect: RECT,
     pub pending_cookies: Option<Vec<StoredCookie>>,
     pub snapshot_in_flight: bool,
+    pub active_profile_key: String,
+    pub env_generation: u64,
 }
 
 impl WebViewHost {
-    pub fn new(parent_hwnd: HWND) -> Self {
+    pub fn new(parent_hwnd: HWND, initial_profile_key: String) -> Self {
         let cls = HSTRING::from("HotelPriceMonitorWebViewHost");
         let wc = WNDCLASSW {
             lpszClassName: PCWSTR(cls.as_ptr()),
@@ -86,6 +150,11 @@ impl WebViewHost {
             )
             .unwrap_or_default()
         };
+        let profile_key = if initial_profile_key.trim().is_empty() {
+            new_ephemeral_profile_key()
+        } else {
+            initial_profile_key
+        };
         Self {
             parent_hwnd,
             host_hwnd,
@@ -100,6 +169,8 @@ impl WebViewHost {
             last_rect: RECT::default(),
             pending_cookies: None,
             snapshot_in_flight: false,
+            active_profile_key: profile_key,
+            env_generation: 1,
         }
     }
 
@@ -107,12 +178,16 @@ impl WebViewHost {
         if self.init_started || self.host_hwnd.is_invalid() {
             return;
         }
+        if !is_safe_profile_segment(self.active_profile_key.trim()) {
+            self.active_profile_key = new_ephemeral_profile_key();
+        }
         self.init_started = true;
-        let user_data = app_data_dir().join("WebView2");
+        let user_data = profiles_root().join(&self.active_profile_key);
         let _ = std::fs::create_dir_all(&user_data);
         let ud_w = HSTRING::from(user_data.to_string_lossy().as_ref());
         let parent_main = self.parent_hwnd;
         let host_hwnd = self.host_hwnd;
+        let gen = self.env_generation;
 
         let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
             move |err, env| {
@@ -144,7 +219,7 @@ impl WebViewHost {
                             return Ok(());
                         }
                         if let Some(ctrl) = ctrl {
-                            let boxed = Box::new(ctrl);
+                            let boxed = Box::new(WvReadyPayload { gen, ctrl });
                             let ptr = Box::into_raw(boxed) as isize;
                             unsafe {
                                 let _ = PostMessageW(
@@ -190,12 +265,20 @@ impl WebViewHost {
         if ptr == 0 {
             return;
         }
-        let ctrl = unsafe { *Box::from_raw(ptr as *mut ICoreWebView2Controller) };
+        let payload = unsafe { *Box::from_raw(ptr as *mut WvReadyPayload) };
+        if payload.gen != self.env_generation {
+            unsafe {
+                let _ = payload.ctrl.Close();
+            }
+            return;
+        }
+        let ctrl = payload.ctrl;
         let Ok(wv) = (unsafe { ctrl.CoreWebView2() }) else {
             self.failed_msg = Some("CoreWebView2 unavailable".into());
             return;
         };
         let parent_main = self.parent_hwnd;
+        let gen = self.env_generation;
         unsafe {
             let mut tok1 = 0i64;
             let _ = wv.add_NavigationStarting(
@@ -225,7 +308,7 @@ impl WebViewHost {
                         Some(parent_main),
                         WM_WEBVIEW_EVENT,
                         WPARAM(WV_EVT_NAV_DONE),
-                        LPARAM(0),
+                        LPARAM(gen as isize),
                     );
                     Ok(())
                 })),
@@ -275,6 +358,7 @@ impl WebViewHost {
         };
         self.snapshot_in_flight = true;
         let parent_main = self.parent_hwnd;
+        let gen = self.env_generation;
         let stream_for_cb = stream.clone();
         let handler = CapturePreviewCompletedHandler::create(Box::new(move |err| {
             let mut png_bytes = Vec::new();
@@ -297,7 +381,10 @@ impl WebViewHost {
                     }
                 }
             }
-            let ptr = Box::into_raw(Box::new(png_bytes)) as isize;
+            let ptr = Box::into_raw(Box::new(WvSnapshotPayload {
+                gen,
+                png: png_bytes,
+            })) as isize;
             unsafe {
                 let _ = PostMessageW(
                     Some(parent_main),
@@ -317,6 +404,9 @@ impl WebViewHost {
         let Some(ref wv) = self.webview else { return };
         let Ok(wv2) = wv.cast::<ICoreWebView2_2>() else { return };
         let Ok(mgr) = (unsafe { wv2.CookieManager() }) else { return };
+        unsafe {
+            let _ = mgr.DeleteAllCookies();
+        }
         for c in session::get_runtime_cookies() {
             let n = HSTRING::from(&c.name);
             let v = HSTRING::from(&c.value);
@@ -351,6 +441,7 @@ impl WebViewHost {
         let Ok(mgr) = (unsafe { wv2.CookieManager() }) else { return };
         let url_w = HSTRING::from("");
         let parent_main = self.parent_hwnd;
+        let gen = self.env_generation;
         let handler = GetCookiesCompletedHandler::create(Box::new(move |err, list| {
             if err.is_err() {
                 return Ok(());
@@ -410,7 +501,10 @@ impl WebViewHost {
                 }
             }
             let vec_cookies: Vec<StoredCookie> = out.into_values().collect();
-            let ptr = Box::into_raw(Box::new(vec_cookies)) as isize;
+            let ptr = Box::into_raw(Box::new(WvCookiesPayload {
+                gen,
+                cookies: vec_cookies,
+            })) as isize;
             unsafe {
                 let _ = PostMessageW(
                     Some(parent_main),
@@ -458,7 +552,49 @@ impl WebViewHost {
         }
     }
 
+    pub fn switch_profile(&mut self, profile_key: &str, start_immediately: bool) {
+        let key = if profile_key.trim().is_empty() {
+            new_ephemeral_profile_key()
+        } else {
+            profile_key.trim().to_string()
+        };
+        if self.active_profile_key == key && (self.init_started || self.ready) {
+            if !start_immediately {
+                self.close();
+            }
+            return;
+        }
+        self.close();
+        self.active_profile_key = key;
+        if start_immediately {
+            self.ensure_started();
+        }
+    }
+
+    pub fn adopt_pending_profile(&mut self, new_account_id: &str) {
+        let old_key = self.active_profile_key.clone();
+        self.close();
+        if !new_account_id.trim().is_empty() {
+            self.active_profile_key = new_account_id.trim().to_string();
+            if old_key.starts_with("pending_") && is_safe_profile_segment(&self.active_profile_key) {
+                let src = profiles_root().join(&old_key);
+                let dst = profiles_root().join(&self.active_profile_key);
+                if src.exists() && !dst.exists() {
+                    let _ = std::fs::rename(&src, &dst);
+                }
+            }
+        } else {
+            self.active_profile_key = new_ephemeral_profile_key();
+        }
+    }
+
     pub fn close(&mut self) {
+        self.env_generation = self.env_generation.wrapping_add(1);
+        self.init_started = false;
+        self.ready = false;
+        self.nav_completed = false;
+        self.snapshot_in_flight = false;
+        self.failed_msg = None;
         if let Some(ctrl) = self.controller.take() {
             unsafe {
                 let _ = ctrl.Close();

@@ -48,6 +48,9 @@ async fn post_profile_endpoint(endpoint: &str, body: &'static [u8], guid: &str) 
 }
 
 pub async fn get_profile() -> Result<Option<CtripUserProfile>, String> {
+    if session::guid_cookie().is_none() {
+        let _ = http::get_bytes(http::HOME_URL, None, TIMEOUT).await;
+    }
     let guid = session::guid_cookie().ok_or_else(|| i18n::get("Account.MissingGuid").to_string())?;
     let (level_res, user_res) = tokio::join!(
         post_profile_endpoint(LEVEL_URL, b"{}", &guid),

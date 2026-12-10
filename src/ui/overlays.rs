@@ -964,6 +964,27 @@ fn draw_modal(
             false,
             None,
         ),
+        ModalKind::FetchFailureWarning { count, detail, paused_monitor } => {
+            let mut msg = i18n::fmt("FetchWarning.Message", &[&count.to_string()]);
+            if *paused_monitor {
+                msg.push_str("\n\n");
+                msg.push_str(i18n::get("FetchWarning.AutoPausedLine"));
+            }
+            if !detail.trim().is_empty() {
+                msg.push_str("\n\n");
+                msg.push_str(&i18n::fmt("FetchWarning.Detail", &[detail]));
+            }
+            (
+                i18n::get("FetchWarning.Title").to_string(),
+                msg,
+                Some((i18n::get("FetchWarning.OpenAccounts"), BtnStyle::Accent)),
+                None,
+                i18n::get("Common.GotIt"),
+                None,
+                false,
+                None,
+            )
+        }
         ModalKind::ExpiredRoomsCleaned { summary } => (
             i18n::get("Price.ExpiredRoomsCleanedTitle").to_string(),
             summary.clone(),
@@ -1717,8 +1738,15 @@ fn draw_teaching_tip(
         TeachingTipKind::Onboarding(5) => st.expected_price_anchor,
         TeachingTipKind::Onboarding(6) => st.monitor_toggle_anchor,
         TeachingTipKind::IntervalRisk => st.interval_risk_anchor,
-        TeachingTipKind::LoginPrompt => st.query_card_anchor,
+        TeachingTipKind::LoginPrompt => st.teaching_tip.anchor,
         TeachingTipKind::ProxyIncomplete => st.proxy_host_anchor,
+        TeachingTipKind::QueryRateLimit => {
+            if st.fetch_btn_anchor.w > 0.0 {
+                st.fetch_btn_anchor
+            } else {
+                st.query_card_anchor
+            }
+        }
         TeachingTipKind::Onboarding(_) => st.teaching_tip.anchor,
     };
     let a = if live_anchor.w > 0.0 && live_anchor.h > 0.0 {
@@ -1736,11 +1764,16 @@ fn draw_teaching_tip(
         return;
     }
 
-    let (glyph, title, subtitle, btns): (char, &str, &str, Vec<(&str, BtnStyle, Action)>) = match kind {
+    let (glyph, title, subtitle, btns): (
+        char,
+        &str,
+        std::borrow::Cow<'static, str>,
+        Vec<(&str, BtnStyle, Action)>,
+    ) = match kind {
         TeachingTipKind::Onboarding(0) => (
             '\u{E77B}',
             i18n::get("Onboarding.Account.Title"),
-            i18n::get("Onboarding.Account.Body"),
+            std::borrow::Cow::Borrowed(i18n::get("Onboarding.Account.Body")),
             vec![
                 (i18n::get("Onboarding.Next"), BtnStyle::Accent, Action::TeachingTipAction),
                 (i18n::get("Onboarding.Skip"), BtnStyle::Standard, Action::TeachingTipClose),
@@ -1749,7 +1782,7 @@ fn draw_teaching_tip(
         TeachingTipKind::Onboarding(1) => (
             '\u{E721}',
             i18n::get("Onboarding.Search.Title"),
-            i18n::get("Onboarding.Search.Body"),
+            std::borrow::Cow::Borrowed(i18n::get("Onboarding.Search.Body")),
             vec![
                 (i18n::get("Onboarding.Next"), BtnStyle::Accent, Action::TeachingTipAction),
                 (i18n::get("Onboarding.Skip"), BtnStyle::Standard, Action::TeachingTipClose),
@@ -1758,7 +1791,7 @@ fn draw_teaching_tip(
         TeachingTipKind::Onboarding(2) => (
             '\u{E787}',
             i18n::get("Onboarding.CheckIn.Title"),
-            i18n::get("Onboarding.CheckIn.Body"),
+            std::borrow::Cow::Borrowed(i18n::get("Onboarding.CheckIn.Body")),
             vec![
                 (i18n::get("Onboarding.Next"), BtnStyle::Accent, Action::TeachingTipAction),
                 (i18n::get("Onboarding.Skip"), BtnStyle::Standard, Action::TeachingTipClose),
@@ -1767,7 +1800,7 @@ fn draw_teaching_tip(
         TeachingTipKind::Onboarding(3) => (
             '\u{E895}',
             i18n::get("Onboarding.Fetch.Title"),
-            i18n::get("Onboarding.Fetch.Body"),
+            std::borrow::Cow::Borrowed(i18n::get("Onboarding.Fetch.Body")),
             vec![
                 (i18n::get("Onboarding.Next"), BtnStyle::Accent, Action::TeachingTipAction),
                 (i18n::get("Onboarding.Skip"), BtnStyle::Standard, Action::TeachingTipClose),
@@ -1776,7 +1809,7 @@ fn draw_teaching_tip(
         TeachingTipKind::Onboarding(4) => (
             '\u{E9D2}',
             i18n::get("Onboarding.MonitorTab.Title"),
-            i18n::get("Onboarding.MonitorTab.Body"),
+            std::borrow::Cow::Borrowed(i18n::get("Onboarding.MonitorTab.Body")),
             vec![
                 (i18n::get("Onboarding.Next"), BtnStyle::Accent, Action::TeachingTipAction),
                 (i18n::get("Onboarding.Skip"), BtnStyle::Standard, Action::TeachingTipClose),
@@ -1785,7 +1818,7 @@ fn draw_teaching_tip(
         TeachingTipKind::Onboarding(5) => (
             '\u{E8C7}',
             i18n::get("Onboarding.ExpectedPrice.Title"),
-            i18n::get("Onboarding.ExpectedPrice.Body"),
+            std::borrow::Cow::Borrowed(i18n::get("Onboarding.ExpectedPrice.Body")),
             vec![
                 (i18n::get("Onboarding.Next"), BtnStyle::Accent, Action::TeachingTipAction),
                 (i18n::get("Onboarding.Skip"), BtnStyle::Standard, Action::TeachingTipClose),
@@ -1794,19 +1827,19 @@ fn draw_teaching_tip(
         TeachingTipKind::Onboarding(_) => (
             '\u{E768}',
             i18n::get("Onboarding.MonitorToggle.Title"),
-            i18n::get("Onboarding.MonitorToggle.Body"),
+            std::borrow::Cow::Borrowed(i18n::get("Onboarding.MonitorToggle.Body")),
             vec![(i18n::get("Onboarding.Finish"), BtnStyle::Standard, Action::TeachingTipClose)],
         ),
         TeachingTipKind::IntervalRisk => (
             '\u{E7BA}',
             i18n::get("IntervalRiskTip.Title"),
-            i18n::get("IntervalRiskTip.Subtitle"),
+            std::borrow::Cow::Borrowed(i18n::get("IntervalRiskTip.Subtitle")),
             vec![(i18n::get("IntervalRiskTip.Close"), BtnStyle::Standard, Action::TeachingTipClose)],
         ),
         TeachingTipKind::LoginPrompt => (
             '\u{E77B}',
             i18n::get("LoginPromptTip.Title"),
-            i18n::get("LoginPromptTip.Subtitle"),
+            std::borrow::Cow::Borrowed(i18n::get("LoginPromptTip.Subtitle")),
             vec![
                 (i18n::get("LoginPromptTip.Action"), BtnStyle::Accent, Action::TeachingTipAction),
                 (i18n::get("LoginPromptTip.Close"), BtnStyle::Standard, Action::TeachingTipClose),
@@ -1815,13 +1848,30 @@ fn draw_teaching_tip(
         TeachingTipKind::ProxyIncomplete => (
             '\u{E7BA}',
             i18n::get("ProxyDialog.MissingTitle"),
-            i18n::get("ProxyDialog.MissingBody"),
+            std::borrow::Cow::Borrowed(i18n::get("ProxyDialog.MissingBody")),
             Vec::new(),
         ),
+        TeachingTipKind::QueryRateLimit => {
+            let remain = st
+                .last_room_query_at
+                .map(|t| 30u64.saturating_sub(t.elapsed().as_secs()).max(1))
+                .unwrap_or(30);
+            (
+                '\u{E823}',
+                i18n::get("QueryRateLimitTip.Title"),
+                std::borrow::Cow::Owned(i18n::fmt(
+                    "QueryRateLimitTip.Subtitle",
+                    &[&remain.to_string()],
+                )),
+                vec![(i18n::get("Common.GotIt"), BtnStyle::Standard, Action::TeachingTipClose)],
+            )
+        }
     };
 
     let tip_w = match kind {
-        TeachingTipKind::IntervalRisk | TeachingTipKind::ProxyIncomplete => 300.0f32,
+        TeachingTipKind::IntervalRisk
+        | TeachingTipKind::ProxyIncomplete
+        | TeachingTipKind::QueryRateLimit => 300.0f32,
         _ => 328.0f32,
     };
     // Left icon (32+14) + Right close btn space; body wraps to text_w
@@ -1829,7 +1879,7 @@ fn draw_teaching_tip(
     let close_pad_right = 44.0f32;
     let title_w = (tip_w - content_x_off - close_pad_right).max(80.0);
     let sub_w = (tip_w - content_x_off - 16.0).max(80.0);
-    let (_, sub_h) = gfx.measure_text(subtitle, FontKind::Body, None, sub_w, true);
+    let (_, sub_h) = gfx.measure_text(&subtitle, FontKind::Body, None, sub_w, true);
     let btn_row_h = if btns.is_empty() { 0.0 } else { 46.0 };
     let tip_h = (16.0 + 22.0 + 4.0 + sub_h.max(20.0) + btn_row_h + 16.0).clamp(84.0, 240.0);
 
@@ -1926,7 +1976,7 @@ fn draw_teaching_tip(
         true,
     );
     gfx.draw_text(
-        subtitle,
+        &subtitle,
         Rect::new(card.x + content_x_off, card.y + 40.0, sub_w, sub_h + 4.0),
         FontKind::Body,
         None,
