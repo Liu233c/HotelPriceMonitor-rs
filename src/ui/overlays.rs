@@ -589,7 +589,7 @@ fn draw_calendar_popup(
 
 fn draw_combo_popup(
     gfx: &mut Gfx,
-    st: &AppState,
+    st: &mut AppState,
     hits: &mut HitRegistry,
     pal: &ThemePalette,
     client: Rect,
@@ -630,54 +630,80 @@ fn draw_combo_popup(
     };
 
     let a = st.combo_popup.anchor;
-    let item_h = 32.0f32;
-    let raw_h = items.len() as f32 * item_h + 10.0;
-    let pw = a.w.max(150.0).min(client.w - 16.0);
+    let pad_y = 4.0f32;
+    let pad_x = 4.0f32;
+    let row_h = 32.0f32;
+    let row_gap = 2.0f32;
+    let n = items.len().max(1);
+    let raw_h = pad_y * 2.0 + n as f32 * row_h + (n.saturating_sub(1)) as f32 * row_gap;
+    let pw = (a.w + pad_x * 2.0).max(128.0).min(client.w - 16.0);
     let max_h = (client.h - 80.0).max(120.0);
     let ph = raw_h.min(max_h);
-    let px = a.x.clamp(client.x + 8.0, (client.right() - pw - 8.0).max(client.x + 8.0));
-    let flipped = a.bottom() + 4.0 + ph > client.bottom() - 8.0;
-    let py = if !flipped {
-        a.bottom() + 4.0
-    } else {
-        (a.y - ph - 4.0).max(client.y + 52.0)
-    };
+    let px = (a.x - pad_x).clamp(client.x + 8.0, (client.right() - pw - 8.0).max(client.x + 8.0));
+
+    // Lock the layout anchor index on open so selecting a new item never shifts the popup while closing
+    let anchor_idx = *st.combo_popup.locked_active_idx.get_or_insert(active_idx);
+    let avail_h = (ph - pad_y * 2.0 - (n.saturating_sub(1)) as f32 * row_gap).max(20.0);
+    let eff_row_h = (avail_h / n as f32).min(row_h);
+    let sel_offset_y = pad_y + anchor_idx as f32 * (eff_row_h + row_gap);
+    let py = (a.y - sel_offset_y).clamp(
+        client.y + 50.0,
+        (client.bottom() - ph - 8.0).max(client.y + 50.0),
+    );
     let card = Rect::new(px, py, pw, ph);
 
     let op = st.combo_popup.anim.opacity.value(now);
-    let p = st.combo_popup.anim.progress.value(now);
-    let dy = (if flipped { 8.0 } else { -8.0 }) * (1.0 - p);
-    let sy = 0.90 + 0.10 * p;
-    let pivot_y = if flipped { card.bottom() } else { card.y };
+    let p = st.combo_popup.anim.progress.value(now).clamp(0.0, 1.0);
+
+    // Authentic WinUI 3 SplitOpenThemeAnimation: expands upward & downward from the anchored item
+    let start_top = a.y.clamp(card.y, card.bottom());
+    let start_bot = a.bottom().clamp(start_top, card.bottom());
+    let cur_top = start_top + (card.y - start_top) * p;
+    let cur_bot = start_bot + (card.bottom() - start_bot) * p;
+    let cur_card = Rect::new(card.x, cur_top, card.w, (cur_bot - cur_top).max(a.h.min(card.h)));
+    let pivot_y = card.y + sel_offset_y + eff_row_h * 0.5;
 
     if st.combo_popup.anim.open {
         hits.push_blocking(client, Action::BackdropDismiss);
         hits.push_blocking(card, Action::Noop);
     }
-    let guard = gfx.push_transform_opacity(card, 0.0, dy, 1.0, sy, card.cx(), pivot_y, op);
-    gfx.fill_solid_popup(card, 8.0, pal, 1.0);
+    let guard = gfx.push_transform_opacity(cur_card, 0.0, 0.0, 1.0, 1.0, cur_card.cx(), pivot_y, op);
+    gfx.fill_solid_popup(cur_card, 8.0, pal, 1.0);
 
-    gfx.push_clip(card.inset(4.0));
-    let step_h = ((card.h - 10.0) / items.len().max(1) as f32).min(item_h);
-    let mut y = card.y + 5.0;
+    gfx.push_clip(cur_card.inset(2.0));
+    let mut y = card.y + pad_y;
     for (idx, lbl) in items.iter().enumerate() {
-        let row = Rect::new(card.x + 5.0, y, card.w - 10.0, step_h);
+        let item_cy = y + eff_row_h * 0.5;
+        let split_dy = (item_cy - pivot_y) * 0.14 * (1.0 - p);
+        let row = Rect::new(card.x + pad_x, y - split_dy, card.w - pad_x * 2.0, eff_row_h);
         let act = Action::SelectCombo(kind, idx as u8);
+        let is_sel = idx == active_idx;
+        let is_prs = st.pressed_action.as_ref() == Some(&act);
         let ht = hits.hover_factor(st.hover_action.as_ref(), &act);
-        let base_a: f32 = if idx == active_idx { 0.7 } else { 0.0 };
-        let eff_a = base_a.max(ht);
-        if eff_a > 0.005 {
-            gfx.fill_round(row, 4.0, with_alpha(pal.subtle_hover, eff_a));
+
+        if is_prs {
+            gfx.fill_round(row, 4.0, pal.subtle_pressed);
+        } else if is_sel {
+            let bg = crate::ui::theme::lerp_color(pal.subtle_hover, pal.subtle_pressed, ht * 0.65);
+            gfx.fill_round(row, 4.0, bg);
+        } else if ht > 0.005 {
+            gfx.fill_round(row, 4.0, with_alpha(pal.subtle_hover, ht));
         }
-        if idx == active_idx {
-            gfx.fill_round(Rect::new(row.x + 1.0, row.y + 6.0, 3.0, row.h - 12.0), 1.5, pal.accent);
+
+        if is_sel {
+            let pill_h = if is_prs { 10.0 } else { 16.0 };
+            gfx.fill_round(
+                Rect::new(row.x + 0.5, row.cy() - pill_h * 0.5, 3.0, pill_h),
+                1.5,
+                pal.accent,
+            );
         }
         gfx.draw_text(
             lbl,
-            Rect::new(row.x + 12.0, row.y, row.w - 24.0, row.h),
+            Rect::new(row.x + 11.0, row.y, row.w - 20.0, row.h),
             FontKind::Body,
-            None,
-            pal.text_primary,
+            Some(14.0),
+            if is_prs { pal.text_secondary } else { pal.text_primary },
             TextAlign::Left,
             VAlign::Center,
             false,
@@ -686,7 +712,7 @@ fn draw_combo_popup(
         if st.combo_popup.anim.open {
             hits.push(row, act);
         }
-        y += step_h;
+        y += eff_row_h + row_gap;
     }
     gfx.pop_clip();
     gfx.pop_transform_opacity(guard);

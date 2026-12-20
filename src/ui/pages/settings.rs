@@ -278,25 +278,38 @@ fn draw_combo_card(
     draw_settings_card_frame(gfx, hits, pal, r, icon, title, desc, 200.0, None, st.hover_action.as_ref(), false);
     let cr = Rect::new(r.right() - 206.0, r.y + (CARD_H - 32.0) * 0.5, 190.0, 32.0);
     let act = Action::OpenCombo(kind);
+    let is_open = st.combo_popup.open == Some(kind);
+    let is_prs = st.pressed_action.as_ref() == Some(&act);
     let ht = hits.hover_factor(st.hover_action.as_ref(), &act);
-    gfx.fill_round(
-        cr.inset(1.0),
-        3.0,
-        crate::ui::theme::lerp_color(pal.control_bg, pal.control_hover, ht),
-    );
-    gfx.stroke_control_elevation(cr, 4.0, pal);
+    let bg = if is_prs || is_open {
+        pal.control_pressed
+    } else {
+        crate::ui::theme::lerp_color(pal.control_bg, pal.control_hover, ht)
+    };
+    gfx.fill_round(cr.inset(0.5), 3.5, bg);
+    if is_prs || is_open {
+        gfx.stroke_round(cr, 4.0, 1.0, pal.control_border);
+    } else {
+        gfx.stroke_control_elevation(cr, 4.0, pal);
+    }
     gfx.draw_text(
         val,
-        Rect::new(cr.x + 12.0, cr.y, cr.w - 34.0, cr.h),
+        Rect::new(cr.x + 11.0, cr.y, cr.w - 32.0, cr.h),
         FontKind::Body,
-        None,
-        pal.text_primary,
+        Some(14.0),
+        if is_prs { pal.text_secondary } else { pal.text_primary },
         TextAlign::Left,
         VAlign::Center,
         false,
         true,
     );
-    gfx.draw_glyph('\u{E70D}', Rect::new(cr.right() - 26.0, cr.y, 16.0, cr.h), 10.0, pal.text_secondary);
+    let chev_dy = if is_prs { 1.0 } else { 0.0 };
+    gfx.draw_glyph(
+        '\u{E70D}',
+        Rect::new(cr.right() - 24.0, cr.y + chev_dy, 14.0, cr.h),
+        10.0,
+        if is_prs { pal.text_tertiary } else { pal.text_secondary },
+    );
     hits.push(cr, act);
     if st.combo_popup.open == Some(kind) {
         st.combo_popup.anchor = cr;

@@ -70,7 +70,7 @@ pub fn draw_button_corners(
             if !enabled {
                 (pal.control_disabled, pal.text_disabled)
             } else if is_prs {
-                (pal.accent_pressed, pal.accent_fg)
+                (pal.accent_pressed, with_alpha(pal.accent_fg, 0.70))
             } else {
                 (lerp_color(pal.accent, pal.accent_hover, ht), pal.accent_fg)
             }
@@ -83,7 +83,16 @@ pub fn draw_button_corners(
             } else {
                 with_alpha(pal.subtle_hover, ht)
             };
-            (b, if enabled { pal.text_primary } else { pal.text_disabled })
+            (
+                b,
+                if !enabled {
+                    pal.text_disabled
+                } else if is_prs {
+                    pal.text_secondary
+                } else {
+                    pal.text_primary
+                },
+            )
         }
         BtnStyle::Danger => (
             if !enabled {
@@ -93,7 +102,13 @@ pub fn draw_button_corners(
             } else {
                 lerp_color(pal.control_bg, pal.danger_bg, ht)
             },
-            if enabled { pal.danger_fg } else { pal.text_disabled },
+            if !enabled {
+                pal.text_disabled
+            } else if is_prs {
+                with_alpha(pal.danger_fg, 0.75)
+            } else {
+                pal.danger_fg
+            },
         ),
         BtnStyle::Standard => (
             if !enabled {
@@ -103,7 +118,13 @@ pub fn draw_button_corners(
             } else {
                 lerp_color(pal.control_bg, pal.control_hover, ht)
             },
-            if enabled { pal.text_primary } else { pal.text_disabled },
+            if !enabled {
+                pal.text_disabled
+            } else if is_prs {
+                pal.text_secondary
+            } else {
+                pal.text_primary
+            },
         ),
     };
 
@@ -120,50 +141,73 @@ pub fn draw_button_corners(
         let radius = corners.0;
         if style == BtnStyle::Accent {
             gfx.fill_round(rect, radius, bg);
-            if enabled {
+            if enabled && !is_prs {
                 gfx.stroke_accent_elevation(rect, radius, pal);
+            } else if !enabled {
+                gfx.stroke_round(rect, radius, 1.0, pal.control_border);
+            }
+        } else {
+            gfx.fill_round(rect.inset(0.5), (radius - 0.5).max(0.0), bg);
+            if is_prs || !enabled {
+                gfx.stroke_round(rect, radius, 1.0, pal.control_border);
             } else {
                 gfx.stroke_control_elevation(rect, radius, pal);
             }
-        } else {
-            // WinUI BackgroundSizing=InnerBorderEdge: inset fill so the 1px elevation stroke does not double-composite
-            gfx.fill_round(rect.inset(1.0), (radius - 1.0).max(0.0), bg);
-            gfx.stroke_control_elevation(rect, radius, pal);
         }
     } else if style == BtnStyle::Accent {
         gfx.fill_round_corners(rect, corners.0, corners.1, corners.2, corners.3, bg);
-        if enabled {
+        if enabled && !is_prs {
             gfx.stroke_elevation_corners(rect, corners, true, pal);
+        } else if !enabled {
+            gfx.stroke_round_corners(
+                rect,
+                corners.0,
+                corners.1,
+                corners.2,
+                corners.3,
+                1.0,
+                pal.control_border,
+            );
+        }
+    } else {
+        let il = if corners.0 > 0.05 || corners.3 > 0.05 { 0.5 } else { 0.0 };
+        let ir_pad = if corners.1 > 0.05 || corners.2 > 0.05 { 0.5 } else { 0.0 };
+        let ir = Rect::new(rect.x + il, rect.y + 0.5, (rect.w - il - ir_pad).max(0.0), (rect.h - 1.0).max(0.0));
+        gfx.fill_round_corners(
+            ir,
+            (corners.0 - 0.5).max(0.0),
+            (corners.1 - 0.5).max(0.0),
+            (corners.2 - 0.5).max(0.0),
+            (corners.3 - 0.5).max(0.0),
+            bg,
+        );
+        if is_prs || !enabled {
+            gfx.stroke_round_corners(
+                rect,
+                corners.0,
+                corners.1,
+                corners.2,
+                corners.3,
+                1.0,
+                pal.control_border,
+            );
         } else {
             gfx.stroke_elevation_corners(rect, corners, false, pal);
         }
-    } else {
-        let il = if corners.0 > 0.05 || corners.3 > 0.05 { 1.0 } else { 0.0 };
-        let ir_pad = if corners.1 > 0.05 || corners.2 > 0.05 { 1.0 } else { 0.0 };
-        let ir = Rect::new(rect.x + il, rect.y + 1.0, (rect.w - il - ir_pad).max(0.0), (rect.h - 2.0).max(0.0));
-        gfx.fill_round_corners(
-            ir,
-            (corners.0 - 1.0).max(0.0),
-            (corners.1 - 1.0).max(0.0),
-            (corners.2 - 1.0).max(0.0),
-            (corners.3 - 1.0).max(0.0),
-            bg,
-        );
-        gfx.stroke_elevation_corners(rect, corners, false, pal);
     }
 
     match (icon, label.is_empty()) {
         (Some(ch), true) => {
-            gfx.draw_glyph(ch, rect, 13.0, fg);
+            gfx.draw_glyph(ch, rect, 14.0, fg);
         }
         (Some(ch), false) => {
             let (tw, _) = gfx.measure_text(label, FontKind::Body, None, rect.w - 28.0, false);
-            let total = 14.0 + 6.0 + tw;
-            let start_x = rect.x + ((rect.w - total) * 0.5).max(8.0);
-            gfx.draw_glyph(ch, Rect::new(start_x, rect.y, 14.0, rect.h), 12.5, fg);
+            let total = 14.0 + 8.0 + tw;
+            let start_x = rect.x + ((rect.w - total) * 0.5).max(10.0);
+            gfx.draw_glyph(ch, Rect::new(start_x, rect.y, 14.0, rect.h), 13.0, fg);
             gfx.draw_text(
                 label,
-                Rect::new(start_x + 20.0, rect.y, (rect.right() - start_x - 24.0).max(10.0), rect.h),
+                Rect::new(start_x + 22.0, rect.y, (rect.right() - start_x - 26.0).max(10.0), rect.h),
                 FontKind::Body,
                 None,
                 fg,
@@ -220,7 +264,7 @@ pub fn draw_toggle_switch(
     if !label.is_empty() {
         gfx.draw_text(
             label,
-            Rect::new(rect.x, rect.y, (track.x - rect.x - 10.0).max(20.0), rect.h),
+            Rect::new(rect.x, rect.y, (track.x - rect.x - 12.0).max(20.0), rect.h),
             FontKind::Body,
             None,
             pal.text_primary,
@@ -231,16 +275,25 @@ pub fn draw_toggle_switch(
         );
     }
 
-    let off_bg = lerp_color(pal.control_bg, pal.subtle_hover, hover_t);
-    let on_bg = lerp_color(pal.accent, pal.accent_hover, hover_t);
+    let off_bg = if is_prs {
+        pal.control_pressed
+    } else {
+        lerp_color(pal.control_alt_bg, pal.subtle_hover, hover_t)
+    };
+    let on_bg = if is_prs {
+        pal.accent_pressed
+    } else {
+        lerp_color(pal.accent, pal.accent_hover, hover_t)
+    };
     let track_bg = lerp_color(off_bg, on_bg, pos);
-    gfx.fill_round(track, 10.0, track_bg);
+    gfx.fill_round(track.inset(0.5), 9.5, track_bg);
     if pos < 0.999 {
-        gfx.stroke_round(track, 10.0, 1.0, with_alpha(pal.text_tertiary, 1.0 - pos));
+        gfx.stroke_round(track, 10.0, 1.0, with_alpha(pal.control_strong_border, 1.0 - pos));
     }
 
     let cy = track.y + 10.0;
-    let knob_col = lerp_color(pal.text_secondary, pal.accent_fg, pos);
+    let off_knob = lerp_color(pal.text_secondary, pal.text_primary, hover_t * 0.5);
+    let knob_col = lerp_color(off_knob, pal.accent_fg, pos);
     if is_prs {
         // WinUI 3 pressed pill stretch (17x14) clamped cleanly inside track
         let w = 17.0f32;
@@ -299,16 +352,25 @@ pub fn draw_toggle_switch_left(
         track_h,
     );
 
-    let off_bg = lerp_color(pal.control_bg, pal.subtle_hover, hover_t);
-    let on_bg = lerp_color(pal.accent, pal.accent_hover, hover_t);
+    let off_bg = if is_prs {
+        pal.control_pressed
+    } else {
+        lerp_color(pal.control_alt_bg, pal.subtle_hover, hover_t)
+    };
+    let on_bg = if is_prs {
+        pal.accent_pressed
+    } else {
+        lerp_color(pal.accent, pal.accent_hover, hover_t)
+    };
     let track_bg = lerp_color(off_bg, on_bg, pos);
-    gfx.fill_round(track, 10.0, track_bg);
+    gfx.fill_round(track.inset(0.5), 9.5, track_bg);
     if pos < 0.999 {
-        gfx.stroke_round(track, 10.0, 1.0, with_alpha(pal.text_tertiary, 1.0 - pos));
+        gfx.stroke_round(track, 10.0, 1.0, with_alpha(pal.control_strong_border, 1.0 - pos));
     }
 
     let cy = track.y + 10.0;
-    let knob_col = lerp_color(pal.text_secondary, pal.accent_fg, pos);
+    let off_knob = lerp_color(pal.text_secondary, pal.text_primary, hover_t * 0.5);
+    let knob_col = lerp_color(off_knob, pal.accent_fg, pos);
     if is_prs {
         let w = 17.0f32;
         let h = 14.0f32;
@@ -354,12 +416,12 @@ pub fn draw_text_box(
         lerp_color(pal.control_bg, pal.control_hover, ht)
     };
 
-    gfx.fill_round(rect.inset(1.0), 3.0, bg);
+    gfx.fill_round(rect.inset(0.5), 3.5, bg);
 
     if focused {
         gfx.stroke_round(rect, 4.0, 1.0, pal.control_border);
-        let bar = Rect::new(rect.x + 1.0, rect.bottom() - 2.0, rect.w - 2.0, 2.0);
-        gfx.fill_round(bar, 1.0, pal.accent);
+        let bar = Rect::new(rect.x + 0.5, rect.bottom() - 2.0, rect.w - 1.0, 2.0);
+        gfx.fill_round_corners(bar, 0.0, 0.0, 3.5, 3.5, pal.accent);
     } else {
         gfx.stroke_textbox_elevation(rect, 4.0, pal);
     }
@@ -494,13 +556,13 @@ pub fn draw_settings_card_frame(
         }
     } else {
         let bg = lerp_color(pal.card_bg, pal.control_hover, ht);
-        gfx.fill_round(rect, 4.0, bg);
+        gfx.fill_round(rect.inset(0.5), 3.5, bg);
         gfx.stroke_round(rect, 4.0, 1.0, pal.card_border);
     }
 
-    gfx.draw_glyph(icon, Rect::new(rect.x + 18.0, rect.y, 20.0, rect.h), 18.0, pal.text_primary);
-    let text_x = rect.x + 56.0;
-    let text_w = (rect.w - 56.0 - control_w - 24.0).max(60.0);
+    gfx.draw_glyph(icon, Rect::new(rect.x + 16.0, rect.y, 20.0, rect.h), 18.0, pal.text_primary);
+    let text_x = rect.x + 52.0;
+    let text_w = (rect.w - 52.0 - control_w - 20.0).max(60.0);
     if desc.is_empty() {
         gfx.draw_text(
             title,
@@ -514,7 +576,7 @@ pub fn draw_settings_card_frame(
             true,
         );
     } else {
-        let pair_top = rect.y + (rect.h - 40.0) * 0.5;
+        let pair_top = rect.y + (rect.h - 38.0) * 0.5;
         gfx.draw_text(
             title,
             Rect::new(text_x, pair_top, text_w, 20.0),
@@ -528,7 +590,7 @@ pub fn draw_settings_card_frame(
         );
         gfx.draw_text(
             desc,
-            Rect::new(text_x, pair_top + 22.0, text_w, 18.0),
+            Rect::new(text_x, pair_top + 21.0, text_w, 17.0),
             FontKind::Caption,
             None,
             pal.text_secondary,

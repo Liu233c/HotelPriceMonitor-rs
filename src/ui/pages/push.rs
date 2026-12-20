@@ -333,25 +333,38 @@ pub fn draw(
     );
     let prio_rect = Rect::new(g4.right() - 126.0, g4.y + (CARD_H - 32.0) * 0.5, 110.0, 32.0);
     let prio_act = Action::OpenCombo(ComboKind::Priority);
+    let p_open = st.combo_popup.open == Some(ComboKind::Priority);
+    let p_prs = st.pressed_action.as_ref() == Some(&prio_act);
     let p_ht = hits.hover_factor(st.hover_action.as_ref(), &prio_act);
-    gfx.fill_round(
-        prio_rect.inset(1.0),
-        3.0,
-        crate::ui::theme::lerp_color(pal.control_bg, pal.control_hover, p_ht),
-    );
-    gfx.stroke_control_elevation(prio_rect, 4.0, pal);
+    let p_bg = if p_prs || p_open {
+        pal.control_pressed
+    } else {
+        crate::ui::theme::lerp_color(pal.control_bg, pal.control_hover, p_ht)
+    };
+    gfx.fill_round(prio_rect.inset(0.5), 3.5, p_bg);
+    if p_prs || p_open {
+        gfx.stroke_round(prio_rect, 4.0, 1.0, pal.control_border);
+    } else {
+        gfx.stroke_control_elevation(prio_rect, 4.0, pal);
+    }
     gfx.draw_text(
         &cfg.gotify_priority.to_string(),
-        Rect::new(prio_rect.x + 12.0, prio_rect.y, prio_rect.w - 34.0, prio_rect.h),
+        Rect::new(prio_rect.x + 11.0, prio_rect.y, prio_rect.w - 32.0, prio_rect.h),
         FontKind::Body,
-        None,
-        pal.text_primary,
+        Some(14.0),
+        if p_prs { pal.text_secondary } else { pal.text_primary },
         TextAlign::Left,
         VAlign::Center,
         false,
         false,
     );
-    gfx.draw_glyph('\u{E70D}', Rect::new(prio_rect.right() - 26.0, prio_rect.y, 16.0, prio_rect.h), 10.0, pal.text_secondary);
+    let p_chev_dy = if p_prs { 1.0 } else { 0.0 };
+    gfx.draw_glyph(
+        '\u{E70D}',
+        Rect::new(prio_rect.right() - 24.0, prio_rect.y + p_chev_dy, 14.0, prio_rect.h),
+        10.0,
+        if p_prs { pal.text_tertiary } else { pal.text_secondary },
+    );
     hits.push(prio_rect, prio_act);
     if st.combo_popup.open == Some(ComboKind::Priority) {
         st.combo_popup.anchor = prio_rect;

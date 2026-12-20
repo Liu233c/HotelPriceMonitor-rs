@@ -505,6 +505,7 @@ pub struct ComboPopupState {
     pub open: Option<ComboKind>,
     pub last_kind: Option<ComboKind>,
     pub anchor: Rect,
+    pub locked_active_idx: Option<usize>,
     pub anim: PopupAnim,
 }
 
@@ -514,6 +515,7 @@ impl Default for ComboPopupState {
             open: None,
             last_kind: None,
             anchor: Rect::default(),
+            locked_active_idx: None,
             anim: PopupAnim::default(),
         }
     }
@@ -525,6 +527,7 @@ impl ComboPopupState {
         self.open = kind;
         if let Some(k) = kind {
             self.last_kind = Some(k);
+            self.locked_active_idx = None;
             self.anim.open_now(now);
         } else {
             self.anim.close_now(now);
@@ -661,6 +664,7 @@ pub struct AppState {
     pub evt_tx: Sender<AppEvent>,
     pub hwnd: windows::Win32::Foundation::HWND,
     pub is_dark: bool,
+    pub window_active: bool,
     pub active_page: NavPage,
     pub monitor_subview: MonitorSubView,
     pub back_stack: Vec<BackStep>,
@@ -856,6 +860,7 @@ impl AppState {
             evt_tx,
             hwnd,
             is_dark: crate::ui::theme::resolve_is_dark(),
+            window_active: true,
             active_page: NavPage::Monitor,
             monitor_subview: MonitorSubView::Query,
             back_stack: Vec::new(),

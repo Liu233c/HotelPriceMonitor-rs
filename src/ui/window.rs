@@ -677,8 +677,13 @@ impl MainWindow {
                     LRESULT(0)
                 }
                 WM_ACTIVATE => {
-                    if (wparam.0 & 0xFFFF) != WA_INACTIVE as usize {
+                    let active = (wparam.0 & 0xFFFF) != WA_INACTIVE as usize;
+                    if active {
                         self.tray.on_window_activated(self.st.monitoring);
+                    }
+                    if self.st.window_active != active {
+                        self.st.window_active = active;
+                        self.schedule_render();
                     }
                     LRESULT(0)
                 }
@@ -1541,16 +1546,23 @@ impl MainWindow {
         }
         self.hits.push(pane_r, Action::TogglePane);
 
-        // App title + subtle version (matches Fig 1/Fig 5)
+        // App title + subtle version (dims when window is inactive, matching WinUI 3)
+        let active = self.st.window_active;
         let title_x = 92.0f32.max(pane_w.min(92.0));
         let app_title = i18n::get("MainWindow.Title");
         let title_w = self.gfx.measure_text(app_title, FontKind::Caption, Some(12.0), 200.0, false).0;
+        let title_fg = if active { pal.text_primary } else { pal.text_disabled };
+        let ver_fg = if active {
+            pal.text_tertiary
+        } else {
+            with_alpha(pal.text_disabled, 0.75)
+        };
         self.gfx.draw_text(
             app_title,
             Rect::new(title_x, 0.0, (w - 280.0).max(120.0), TITLEBAR_H),
             FontKind::Caption,
             Some(12.0),
-            pal.text_primary,
+            title_fg,
             TextAlign::Left,
             VAlign::Center,
             false,
@@ -1561,7 +1573,7 @@ impl MainWindow {
             Rect::new(title_x + title_w + 8.0, 0.5, 80.0, TITLEBAR_H),
             FontKind::Caption,
             Some(11.0),
-            pal.text_tertiary,
+            ver_fg,
             TextAlign::Left,
             VAlign::Center,
             false,
@@ -1569,6 +1581,7 @@ impl MainWindow {
         );
 
         let (min_r, max_r, close_r) = self.title_caption_rects(w);
+        let cap_rest_fg = if active { pal.text_primary } else { pal.text_disabled };
         for (r, act, ch, is_close) in [
             (min_r, Action::TitleMin, '\u{E921}', false),
             (
@@ -1591,7 +1604,7 @@ impl MainWindow {
                     (
                         crate::ui::theme::rgba(196, 43, 28, (255.0 * ht).round() as u8),
                         crate::ui::theme::lerp_color(
-                            pal.text_primary,
+                            cap_rest_fg,
                             crate::ui::theme::rgba(255, 255, 255, 255),
                             ht,
                         ),
@@ -1600,7 +1613,10 @@ impl MainWindow {
             } else if prs {
                 (pal.subtle_pressed, pal.text_primary)
             } else {
-                (with_alpha(pal.subtle_hover, ht), pal.text_primary)
+                (
+                    with_alpha(pal.subtle_hover, ht),
+                    crate::ui::theme::lerp_color(cap_rest_fg, pal.text_primary, ht),
+                )
             };
             if bg.a > 0.005 {
                 self.gfx.fill_rect(r, bg);
